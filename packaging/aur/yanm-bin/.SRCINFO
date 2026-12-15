@@ -1,6 +1,6 @@
 pkgbase = yanm-bin
 	pkgdesc = Single-binary Linux network manager, sysctl/qdisc optimizer, diagnostics tool, and MCP server
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/Ian-bug/YetAnotherNetworkManager
 	arch = x86_64
@@ -12,12 +12,14 @@ pkgbase = yanm-bin
 	optdepends = polkit: desktop pkexec privilege escalation for MCP mode
 	optdepends = iw: disable Wi-Fi power saving in Gaming preset
 	optdepends = iputils: ICMP ping probes for 3-hop and bufferbloat diagnostics
+	optdepends = hostapd: simultaneous Wi-Fi sharing hotspot (STA+AP)
+	optdepends = dnsmasq: DHCP/DNS server for virtual AP hotspot
 	provides = yanm
 	conflicts = yanm
 	conflicts = yanm-git
-	source_x86_64 = https://github.com/Ian-bug/YetAnotherNetworkManager/releases/download/v0.1.0/yanm-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-	sha256sums_x86_64 = ac50405a34760901ad1dd7a04434f2c739409a1b228e0250a734ac75e491baf0
-	source_aarch64 = https://github.com/Ian-bug/YetAnotherNetworkManager/releases/download/v0.1.0/yanm-v0.1.0-aarch64-unknown-linux-gnu.tar.gz
-	sha256sums_aarch64 = 45641787f903fd13972c3a2209bd0579f87aa4684c80b8e30f43c215d62876d7
+	source_x86_64 = https://github.com/Ian-bug/YetAnotherNetworkManager/releases/download/v0.2.0/yanm-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums_x86_64 = 330db0eeceb4a47eadc11046f7aebc6aaca2f6f55ec3fe6b093a9eaf9960ae4f
+	source_aarch64 = https://github.com/Ian-bug/YetAnotherNetworkManager/releases/download/v0.2.0/yanm-v0.2.0-aarch64-unknown-linux-gnu.tar.gz
+	sha256sums_aarch64 = 8f737fdbe240b8795594b6dd21c558b1d6bfc68360ed7690b086d4ece23b9cd8
 
 pkgname = yanm-bin
