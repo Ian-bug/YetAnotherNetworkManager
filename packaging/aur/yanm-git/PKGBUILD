@@ -1,0 +1,56 @@
+# Maintainer: Ian-bug <Ian-bug@users.noreply.github.com>
+pkgname=yanm-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Single-binary Linux network manager, sysctl/qdisc optimizer, diagnostics tool, and MCP server"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Ian-bug/YetAnotherNetworkManager"
+license=('MIT')
+depends=('networkmanager' 'gcc-libs')
+makedepends=('cargo' 'git')
+optdepends=(
+    'sudo: interactive privilege escalation in TUI and CLI'
+    'polkit: desktop pkexec privilege escalation for MCP mode'
+    'iw: disable Wi-Fi power saving in Gaming preset'
+    'iputils: ICMP ping probes for 3-hop and bufferbloat diagnostics'
+)
+provides=('yanm')
+conflicts=('yanm' 'yanm-bin')
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "${srcdir}/YetAnotherNetworkManager"
+    if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+        git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+    else
+        printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    fi
+}
+
+prepare() {
+    cd "${srcdir}/YetAnotherNetworkManager"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "${srcdir}/YetAnotherNetworkManager"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+}
+
+check() {
+    cd "${srcdir}/YetAnotherNetworkManager"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen --all-targets
+}
+
+package() {
+    cd "${srcdir}/YetAnotherNetworkManager"
+    install -Dm755 "target/release/yanm" "${pkgdir}/usr/bin/yanm"
+    install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

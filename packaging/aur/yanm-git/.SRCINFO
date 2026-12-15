@@ -1,0 +1,23 @@
+pkgbase = yanm-git
+	pkgdesc = Single-binary Linux network manager, sysctl/qdisc optimizer, diagnostics tool, and MCP server
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/Ian-bug/YetAnotherNetworkManager
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	makedepends = git
+	depends = networkmanager
+	depends = gcc-libs
+	optdepends = sudo: interactive privilege escalation in TUI and CLI
+	optdepends = polkit: desktop pkexec privilege escalation for MCP mode
+	optdepends = iw: disable Wi-Fi power saving in Gaming preset
+	optdepends = iputils: ICMP ping probes for 3-hop and bufferbloat diagnostics
+	provides = yanm
+	conflicts = yanm
+	conflicts = yanm-bin
+	source = git+https://github.com/Ian-bug/YetAnotherNetworkManager.git
+	sha256sums = SKIP
+
+pkgname = yanm-git

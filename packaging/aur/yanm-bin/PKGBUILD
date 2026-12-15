@@ -1,0 +1,28 @@
+# Maintainer: Ian-bug <Ian-bug@users.noreply.github.com>
+pkgname=yanm-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Single-binary Linux network manager, sysctl/qdisc optimizer, diagnostics tool, and MCP server"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Ian-bug/YetAnotherNetworkManager"
+license=('MIT')
+depends=('networkmanager' 'glibc')
+optdepends=(
+    'sudo: interactive privilege escalation in TUI and CLI'
+    'polkit: desktop pkexec privilege escalation for MCP mode'
+    'iw: disable Wi-Fi power saving in Gaming preset'
+    'iputils: ICMP ping probes for 3-hop and bufferbloat diagnostics'
+)
+provides=('yanm')
+conflicts=('yanm' 'yanm-git')
+source_x86_64=("${url}/releases/download/v${pkgver}/yanm-v${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("${url}/releases/download/v${pkgver}/yanm-v${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
+# Replace SKIP with release checksums using `updpkgsums` after publishing the GitHub tag.
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    install -Dm755 "${srcdir}/yanm" "${pkgdir}/usr/bin/yanm"
+    install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "${srcdir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

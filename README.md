@@ -41,6 +41,29 @@ A single-binary Linux network manager, sysctl/qdisc optimizer, 3-hop & bufferblo
 
 ## Build & Install
 
+### Prebuilt Binaries (Linux `x86_64` & `aarch64`)
+
+Download the latest release archive from [GitHub Releases](https://github.com/Ian-bug/YetAnotherNetworkManager/releases):
+
+```bash
+tar -xzf yanm-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 yanm ~/.local/bin/yanm
+```
+
+### Arch / CachyOS (AUR)
+
+AUR packaging files live in [`packaging/aur/`](packaging/aur/):
+
+```bash
+# Once published to AUR:
+paru -S yanm-bin   # or: yay -S yanm-bin / paru -S yanm-git
+
+# Or build locally from this repository:
+cd packaging/aur/yanm-git && makepkg -si
+```
+
+### From Source
+
 ```bash
 git clone https://github.com/Ian-bug/YetAnotherNetworkManager.git
 cd YetAnotherNetworkManager

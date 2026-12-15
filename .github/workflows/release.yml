@@ -3,51 +3,47 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
-  workflow_dispatch:
+      - "v[0-9]+*"
 
 permissions:
   contents: write
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  release-linux-x86_64:
-    name: Build & Publish Linux x86_64
+  create-release:
+    name: Create GitHub Release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run tests before packaging
-        run: cargo test --all-targets --locked
-
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Package tarball and checksum
-        shell: bash
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          PKG="yanm-${TAG}-x86_64-linux"
-          mkdir -p "dist/${PKG}"
-          strip target/release/yanm
-          cp target/release/yanm "dist/${PKG}/yanm"
-          cp README.md "dist/${PKG}/README.md"
-          cp LICENSE "dist/${PKG}/LICENSE"
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+  upload-assets:
+    name: Build & Upload (${{ matrix.target }})
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Upload Rust binary
+        uses: taiki-e/upload-rust-binary-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          generate_release_notes: true
-          files: |
-            dist/yanm-*-x86_64-linux.tar.gz
-            dist/SHA256SUMS
+          bin: yanm
+          target: ${{ matrix.target }}
+          archive: $bin-$tag-$target
+          tar: unix
+          include: LICENSE,README.md
+          checksum: sha256
