@@ -49,6 +49,14 @@ impl fmt::Display for PrivilegeError {
 
 impl std::error::Error for PrivilegeError {}
 
+pub fn is_polkit_desktop_available() -> bool {
+    let ssh = std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_TTY").is_some();
+    let gui = std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    !ssh && gui && Path::new("/usr/bin/pkexec").exists()
+}
+
 pub trait PrivilegedRunner: Send + Sync {
     fn is_root(&self) -> bool;
     fn run_direct<'a>(
@@ -62,6 +70,13 @@ pub trait PrivilegedRunner: Send + Sync {
         program: &'a str,
         args: &'a [&'a str],
     ) -> BoxFuture<'a, Result<CommandOutput, PrivilegeError>>;
+    fn run_pkexec<'a>(
+        &'a self,
+        _program: &'a str,
+        _args: &'a [&'a str],
+    ) -> BoxFuture<'a, Result<CommandOutput, PrivilegeError>> {
+        Box::pin(async { Err(PrivilegeError::AuthRequired) })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -75,6 +90,14 @@ impl SudoRunner {
             || lower.contains("authentication failure")
             || lower.contains("password is required")
         {
+            PrivilegeError::AuthFailed(stderr)
+        } else {
+            PrivilegeError::CommandFailed { code, stderr }
+        }
+    }
+
+    fn classify_pkexec_failure(code: i32, stderr: String) -> PrivilegeError {
+        if code == 126 || code == 127 {
             PrivilegeError::AuthFailed(stderr)
         } else {
             PrivilegeError::CommandFailed { code, stderr }
@@ -172,6 +195,37 @@ impl PrivilegedRunner for SudoRunner {
             }
         })
     }
+
+    fn run_pkexec<'a>(
+        &'a self,
+        program: &'a str,
+        args: &'a [&'a str],
+    ) -> BoxFuture<'a, Result<CommandOutput, PrivilegeError>> {
+        Box::pin(async move {
+            let out = Command::new("pkexec")
+                .arg(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await
+                .map_err(|e| PrivilegeError::Io(e.to_string()))?;
+
+            let code = out.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if out.status.success() {
+                Ok(CommandOutput {
+                    status_code: code,
+                    stdout,
+                    stderr,
+                })
+            } else {
+                Err(Self::classify_pkexec_failure(code, stderr))
+            }
+        })
+    }
 }
 
 struct CachedSecret {
@@ -190,6 +244,7 @@ pub struct PrivilegeManager {
     cache: Arc<Mutex<CacheState>>,
     ttl: Duration,
     runner: Arc<dyn PrivilegedRunner>,
+    allow_polkit_fallback: bool,
 }
 
 impl PrivilegeManager {
@@ -202,7 +257,13 @@ impl PrivilegeManager {
             cache: Arc::new(Mutex::new(CacheState::default())),
             ttl,
             runner,
+            allow_polkit_fallback: false,
         }
+    }
+
+    pub fn with_polkit_fallback(mut self, enabled: bool) -> Self {
+        self.allow_polkit_fallback = enabled;
+        self
     }
 
     pub fn is_root(&self) -> bool {
@@ -296,14 +357,17 @@ impl PrivilegeManager {
         if self.runner.is_root() {
             return self.runner.run_direct(program, args).await;
         }
-        let pw = self
-            .get_cached_password()
-            .ok_or(PrivilegeError::AuthRequired)?;
-        let res = self.runner.run_sudo(&pw, program, args).await;
-        if matches!(res, Err(PrivilegeError::AuthFailed(_))) {
-            self.clear_cache();
+        if let Some(pw) = self.get_cached_password() {
+            let res = self.runner.run_sudo(&pw, program, args).await;
+            if matches!(res, Err(PrivilegeError::AuthFailed(_))) {
+                self.clear_cache();
+            }
+            return res;
         }
-        res
+        if self.allow_polkit_fallback {
+            return self.runner.run_pkexec(program, args).await;
+        }
+        Err(PrivilegeError::AuthRequired)
     }
 
     pub async fn write_root_file_atomic(
@@ -366,6 +430,7 @@ mod tests {
         expected_password: String,
         direct_calls: AtomicUsize,
         sudo_calls: AtomicUsize,
+        pkexec_calls: AtomicUsize,
     }
 
     impl MockPrivilegedRunner {
@@ -375,6 +440,7 @@ mod tests {
                 expected_password: expected_password.to_string(),
                 direct_calls: AtomicUsize::new(0),
                 sudo_calls: AtomicUsize::new(0),
+                pkexec_calls: AtomicUsize::new(0),
             }
         }
     }
@@ -417,6 +483,21 @@ mod tests {
                 } else {
                     Err(PrivilegeError::AuthFailed("Sorry, try again.".into()))
                 }
+            })
+        }
+
+        fn run_pkexec<'a>(
+            &'a self,
+            program: &'a str,
+            _args: &'a [&'a str],
+        ) -> BoxFuture<'a, Result<CommandOutput, PrivilegeError>> {
+            self.pkexec_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(CommandOutput {
+                    status_code: 0,
+                    stdout: format!("pkexec:{program}"),
+                    stderr: String::new(),
+                })
             })
         }
     }
@@ -492,5 +573,31 @@ mod tests {
         assert!(cache_handle.lock().unwrap().secret.is_some());
         drop(pm);
         assert!(cache_handle.lock().unwrap().secret.is_none());
+    }
+
+    #[tokio::test]
+    async fn polkit_fallback_runs_only_when_enabled() {
+        let runner = Arc::new(MockPrivilegedRunner::new(false, "pw"));
+        let pm_off = PrivilegeManager::with_runner(Duration::from_secs(60), runner.clone());
+        assert!(matches!(
+            pm_off.execute("sysctl", &["-a"]).await,
+            Err(PrivilegeError::AuthRequired)
+        ));
+        assert_eq!(runner.pkexec_calls.load(Ordering::SeqCst), 0);
+
+        let pm_on = PrivilegeManager::with_runner(Duration::from_secs(60), runner.clone())
+            .with_polkit_fallback(true);
+        let out = pm_on.execute("sysctl", &["-a"]).await.unwrap();
+        assert_eq!(out.stdout, "pkexec:sysctl");
+        assert_eq!(runner.pkexec_calls.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(
+            SudoRunner::classify_pkexec_failure(126, "dismissed".into()),
+            PrivilegeError::AuthFailed(_)
+        ));
+        assert!(matches!(
+            SudoRunner::classify_pkexec_failure(127, "no agent".into()),
+            PrivilegeError::AuthFailed(_)
+        ));
     }
 }

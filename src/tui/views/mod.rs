@@ -59,6 +59,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             password,
             focus_field,
         } => draw_hotspot_modal(frame, app, ssid, password, *focus_field),
+        Modal::HiddenWifi {
+            ssid,
+            password,
+            focus_field,
+            ..
+        } => draw_hidden_wifi_modal(frame, app, ssid, password, *focus_field),
         Modal::SudoPassword { buffer, error } => {
             draw_sudo_modal(frame, app, buffer, error.as_deref())
         }
@@ -806,6 +812,59 @@ fn draw_hotspot_modal(
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} {} ", app.icons.wifi, tr("hotspot.title"))),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(p, area);
+}
+
+fn draw_hidden_wifi_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    ssid: &str,
+    password: &Zeroizing<String>,
+    focus_field: usize,
+) {
+    let theme = app.current_theme();
+    let area = centered_rect(68, 7, frame.area());
+    frame.render_widget(Clear, area);
+
+    let masked = "*".repeat(password.chars().count());
+    let field_style = |idx: usize| {
+        if focus_field == idx {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        }
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("SSID: {}{}", ssid, if focus_field == 0 { "_" } else { "" }),
+            field_style(0),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Password: {}{}",
+                masked,
+                if focus_field == 1 { "_" } else { "" }
+            ),
+            field_style(1),
+        )),
+        Line::from(Span::styled(
+            tr("hidden.hint"),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.surface).fg(theme.fg))
+                .title(format!(" {} {} ", app.icons.wifi, tr("hidden.title"))),
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(p, area);

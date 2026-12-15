@@ -593,6 +593,7 @@ mod tests {
             applier,
             profile_store: ProfileStore::new(dir.0.clone()),
             prober: Arc::new(MockProber),
+            password_prompter: None,
         };
         McpServer::with_lockout_context(
             ctx,

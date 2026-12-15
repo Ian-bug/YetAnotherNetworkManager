@@ -81,6 +81,10 @@ hint = "Tab:切換欄位  Enter:啟動熱點  Esc:取消（密碼留空為開放
 title = "802.1X 企業網路驗證 (PEAP/TTLS)"
 hint = "Tab:切換欄位  Space:切換 PEAP/TTLS  Enter:連線  Esc:取消"
 
+[hidden]
+title = "連線到隱藏網路 (Hidden SSID)"
+hint = "Tab:切換欄位  Enter:連線  Esc:取消（密碼留空為開放網路）"
+
 [placeholder]
 phase2 = "差異快照還原 (Snapshot Undo/Redo) 與 15 秒安全回滾將於 Phase 2 實作。"
 phase3_opt = "擁塞控制 (BBR)、佇列排程 (fq_codel/cake) 與 CachyOS 預設集將於 Phase 3 實作。"

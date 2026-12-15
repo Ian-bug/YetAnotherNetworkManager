@@ -201,6 +201,10 @@ pub trait NetworkBackend: Send + Sync {
     fn detect_wifi_interface(&self) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async { Ok(None) })
     }
+
+    fn get_wifi_psk<'a>(&'a self, _ssid: &'a str) -> BoxFuture<'a, Result<Option<Zeroizing<String>>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Convert NM 0..=100 quality percentage to approximate dBm (-100 to -30 dBm).
@@ -856,6 +860,31 @@ impl NetworkBackend for ZbusNmBackend {
                 .await
                 .unwrap_or_default();
             Ok(if iface.is_empty() { None } else { Some(iface) })
+        })
+    }
+
+    fn get_wifi_psk<'a>(&'a self, ssid: &'a str) -> BoxFuture<'a, Result<Option<Zeroizing<String>>>> {
+        Box::pin(async move {
+            let conn_path = self.find_saved_wifi_connection(ssid).await?;
+            let secrets: HashMap<String, HashMap<String, OwnedValue>> = self
+                .conn
+                .call_method(
+                    Some(NM_DEST),
+                    conn_path.as_str(),
+                    Some("org.freedesktop.NetworkManager.Settings.Connection"),
+                    "GetSecrets",
+                    &("802-11-wireless-security",),
+                )
+                .await
+                .context("Connection.GetSecrets failed")?
+                .body()
+                .deserialize()?;
+            let psk = secrets
+                .get("802-11-wireless-security")
+                .and_then(|sec| get_str_prop(sec, "psk"))
+                .filter(|s| !s.is_empty())
+                .map(Zeroizing::new);
+            Ok(psk)
         })
     }
 }

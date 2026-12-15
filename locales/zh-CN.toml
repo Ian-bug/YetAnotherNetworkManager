@@ -81,6 +81,10 @@ hint = "Tab:切换字段  Enter:启动热点  Esc:取消（密码留空为开放
 title = "802.1X 企业认证 (PEAP/TTLS)"
 hint = "Tab:切换字段  Space:切换 PEAP/TTLS  Enter:连接  Esc:取消"
 
+[hidden]
+title = "连接到隐藏网络 (Hidden SSID)"
+hint = "Tab:切换字段  Enter:连接  Esc:取消（密码留空为开放网络）"
+
 [placeholder]
 phase2 = "差异快照撤销 (Snapshot Undo/Redo) 与 15 秒安全回滚将在 Phase 2 实现。"
 phase3_opt = "拥塞控制 (BBR)、队列调度 (fq_codel/cake) 与 CachyOS 预设将在 Phase 3 实现。"

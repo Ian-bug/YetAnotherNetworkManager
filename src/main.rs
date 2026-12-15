@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
     };
 
     if args.mcp {
-        let ctx = CliContext::live(backend);
+        let ctx = CliContext::live_mcp(backend);
         return mcp::McpServer::new(ctx).run_stdio().await;
     }
 

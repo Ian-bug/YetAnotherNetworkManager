@@ -66,6 +66,12 @@ pub enum Modal {
         password: Zeroizing<String>,
         focus_field: usize,
     },
+    HiddenWifi {
+        device_path: String,
+        ssid: String,
+        password: Zeroizing<String>,
+        focus_field: usize,
+    },
     SudoPassword {
         buffer: Zeroizing<String>,
         error: Option<String>,
@@ -114,6 +120,11 @@ enum BgEvent {
         cursor: usize,
     },
     HotspotStarted(Result<(String, String)>),
+    QrReady {
+        title: String,
+        lines: Vec<String>,
+        subtitle: String,
+    },
     ProfilesLoaded(Vec<YanmProfile>, Option<ImportReport>),
 }
 
@@ -530,6 +541,46 @@ impl App {
                 }
                 return;
             }
+            Modal::HiddenWifi {
+                device_path,
+                ssid,
+                password,
+                focus_field,
+            } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = Modal::None;
+                        self.input_mode = InputMode::Normal;
+                    }
+                    KeyCode::Tab | KeyCode::Down | KeyCode::Up | KeyCode::BackTab => {
+                        *focus_field = (*focus_field + 1) % 2;
+                    }
+                    KeyCode::Backspace => {
+                        if *focus_field == 0 {
+                            ssid.pop();
+                        } else {
+                            password.pop();
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let dev = device_path.clone();
+                        let target_ssid = ssid.clone();
+                        let pw = password.clone();
+                        self.modal = Modal::None;
+                        self.input_mode = InputMode::Normal;
+                        self.spawn_connect_hidden(dev, target_ssid, pw);
+                    }
+                    KeyCode::Char(c) => {
+                        if *focus_field == 0 {
+                            ssid.push(c);
+                        } else {
+                            password.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             Modal::SudoPassword { buffer, .. } => {
                 match key.code {
                     KeyCode::Esc => {
@@ -667,6 +718,20 @@ impl App {
                 self.input_mode = InputMode::Password;
                 self.modal = Modal::Hotspot {
                     ssid: "yanm-hotspot".into(),
+                    password: Zeroizing::new(String::new()),
+                    focus_field: 0,
+                };
+            }
+            Action::ConnectHidden => {
+                let device_path = self
+                    .networks
+                    .first()
+                    .map(|a| a.device_path.clone())
+                    .unwrap_or_default();
+                self.input_mode = InputMode::Password;
+                self.modal = Modal::HiddenWifi {
+                    device_path,
+                    ssid: String::new(),
                     password: Zeroizing::new(String::new()),
                     focus_field: 0,
                 };
@@ -835,6 +900,29 @@ impl App {
         });
     }
 
+    fn spawn_connect_hidden(&mut self, device_path: String, ssid: String, pw: Zeroizing<String>) {
+        let Some(backend) = self.backend.clone() else {
+            self.status_message = Some("D-Bus unavailable".into());
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        let display_ssid = ssid.clone();
+        self.status_message = Some(format!("Connecting to hidden SSID {display_ssid}..."));
+        tokio::spawn(async move {
+            let sec = if pw.is_empty() {
+                WifiSecurity::Open
+            } else {
+                WifiSecurity::Wpa2
+            };
+            let pw_opt = (!pw.is_empty()).then_some(pw.as_str());
+            let res = backend
+                .connect_hidden(&device_path, &ssid, sec, pw_opt)
+                .await
+                .map(|()| format!("Connected to {display_ssid}"));
+            let _ = tx.send(BgEvent::OpResult(res));
+        });
+    }
+
     fn open_qr_modal(&mut self) {
         if let Some(portal_url) = &self.portal_url {
             if let Ok(lines) = portal_qr_lines(portal_url, self.icons.ascii) {
@@ -850,19 +938,45 @@ impl App {
         let Some(ap) = self.filtered_networks().get(self.selected_index).copied().cloned() else {
             return;
         };
+        let subtitle = format!(
+            "{} ({})",
+            if ap.ssid.is_empty() {
+                tr("conn.hidden_ssid")
+            } else {
+                ap.ssid.clone()
+            },
+            ap.security.label()
+        );
+        let title = tr("qr.title");
+
+        if ap.saved && ap.security.requires_password() {
+            if let Some(backend) = self.backend.clone() {
+                let tx = self.bg_tx.clone();
+                let ascii = self.icons.ascii;
+                tokio::spawn(async move {
+                    let psk = backend.get_wifi_psk(&ap.ssid).await.ok().flatten();
+                    let payload = wifi_qr_payload(
+                        &ap.ssid,
+                        ap.security,
+                        psk.as_deref().map(String::as_str),
+                        ap.hidden,
+                    );
+                    if let Ok(lines) = render_qr_lines(&payload, ascii) {
+                        let _ = tx.send(BgEvent::QrReady {
+                            title,
+                            lines,
+                            subtitle,
+                        });
+                    }
+                });
+                return;
+            }
+        }
+
         let payload = wifi_qr_payload(&ap.ssid, ap.security, None, ap.hidden);
         if let Ok(lines) = render_qr_lines(&payload, self.icons.ascii) {
-            let subtitle = format!(
-                "{} ({})",
-                if ap.ssid.is_empty() {
-                    tr("conn.hidden_ssid")
-                } else {
-                    ap.ssid
-                },
-                ap.security.label()
-            );
             self.modal = Modal::Qr {
-                title: tr("qr.title"),
+                title,
                 lines,
                 subtitle,
             };
@@ -936,6 +1050,14 @@ impl App {
                     }
                 }
             });
+        } else if ap.hidden || ap.ssid.is_empty() {
+            self.input_mode = InputMode::Password;
+            self.modal = Modal::HiddenWifi {
+                device_path: ap.device_path,
+                ssid: String::new(),
+                password: Zeroizing::new(String::new()),
+                focus_field: 0,
+            };
         } else if ap.security == WifiSecurity::Enterprise && !ap.saved {
             self.input_mode = InputMode::Password;
             self.modal = Modal::Enterprise {
@@ -1142,6 +1264,17 @@ impl App {
             }
             BgEvent::HotspotStarted(Err(e)) => {
                 self.status_message = Some(format!("Hotspot error: {e}"));
+            }
+            BgEvent::QrReady {
+                title,
+                lines,
+                subtitle,
+            } => {
+                self.modal = Modal::Qr {
+                    title,
+                    lines,
+                    subtitle,
+                };
             }
             BgEvent::ProfilesLoaded(list, import_rep) => {
                 self.profiles = list;
@@ -1651,6 +1784,16 @@ mod tests {
         // Hotspot modal
         app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
         assert!(matches!(app.modal, Modal::Hotspot { .. }));
+        terminal.draw(|f| views::draw(f, &app)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+
+        // Hidden SSID modal
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::HiddenWifi { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
         terminal.draw(|f| views::draw(f, &app)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.modal, Modal::None));

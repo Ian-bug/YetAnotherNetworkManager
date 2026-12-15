@@ -192,6 +192,11 @@ mod tests {
                 "enterprise.title",
                 "missing enterprise.title for {loc}"
             );
+            assert_ne!(
+                tr("hidden.title"),
+                "hidden.title",
+                "missing hidden.title for {loc}"
+            );
         }
         rust_i18n::set_locale(&prev);
     }

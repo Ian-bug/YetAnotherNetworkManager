@@ -81,6 +81,10 @@ hint = "Tab:Field  Enter:Start Hotspot  Esc:Cancel (empty password = Open AP)"
 title = "802.1X Enterprise Wi-Fi (PEAP/TTLS)"
 hint = "Tab:Field  Space:Toggle PEAP/TTLS  Enter:Connect  Esc:Cancel"
 
+[hidden]
+title = "Connect to Hidden SSID"
+hint = "Tab:Field  Enter:Connect  Esc:Cancel (empty password = Open)"
+
 [placeholder]
 phase2 = "Snapshot Undo/Redo & Safe Revert arrives in Phase 2."
 phase3_opt = "Congestion Control (BBR), qdisc (fq_codel/cake) & CachyOS presets arrive in Phase 3."

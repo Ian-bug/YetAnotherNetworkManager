@@ -6,7 +6,9 @@ use crate::core::nm_dbus::{
     AccessPoint, NetworkBackend, WifiSecurity, render_qr_lines, wifi_qr_payload,
 };
 use crate::core::optimizer::{TuningStatus, read_current_tuning_status};
-use crate::core::privilege::{DEFAULT_TTL, PrivilegeError, PrivilegeManager};
+use crate::core::privilege::{
+    DEFAULT_TTL, PrivilegeError, PrivilegeManager, is_polkit_desktop_available,
+};
 use crate::core::profile::ProfileStore;
 use crate::core::snapshot::{
     DEFAULT_MAX_ENTRIES, SnapshotApplier, SnapshotEntry, SnapshotStore, SystemSnapshotApplier,
@@ -14,9 +16,13 @@ use crate::core::snapshot::{
 };
 use anyhow::{Result, anyhow};
 use clap::Subcommand;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde::Serialize;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
@@ -80,13 +86,28 @@ pub struct CliContext {
     pub applier: Arc<dyn SnapshotApplier>,
     pub profile_store: ProfileStore,
     pub prober: Arc<dyn DiagnosticProber>,
+    pub password_prompter: Option<Arc<dyn Fn() -> Result<Zeroizing<String>> + Send + Sync>>,
 }
 
 impl CliContext {
     pub fn live(backend: Option<Arc<dyn NetworkBackend>>) -> Self {
+        Self::live_with_privilege(backend, PrivilegeManager::new(DEFAULT_TTL))
+    }
+
+    pub fn live_mcp(backend: Option<Arc<dyn NetworkBackend>>) -> Self {
+        Self::live_with_privilege(
+            backend,
+            PrivilegeManager::new(DEFAULT_TTL).with_polkit_fallback(is_polkit_desktop_available()),
+        )
+    }
+
+    fn live_with_privilege(
+        backend: Option<Arc<dyn NetworkBackend>>,
+        privilege_mgr: PrivilegeManager,
+    ) -> Self {
         let store = SnapshotStore::open(default_db_path(), DEFAULT_MAX_ENTRIES)
             .unwrap_or_else(|_| SnapshotStore::in_memory(DEFAULT_MAX_ENTRIES));
-        let privilege = Arc::new(PrivilegeManager::new(DEFAULT_TTL));
+        let privilege = Arc::new(privilege_mgr);
         let applier: Arc<dyn SnapshotApplier> =
             Arc::new(SystemSnapshotApplier::new(Arc::clone(&privilege)));
         Self {
@@ -96,6 +117,7 @@ impl CliContext {
             applier,
             profile_store: ProfileStore::default_store(),
             prober: Arc::new(SystemDiagnosticProber),
+            password_prompter: None,
         }
     }
 }
@@ -145,6 +167,89 @@ pub fn map_privilege_hint(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
+fn read_password_from_tty(prompt: &str) -> Result<Zeroizing<String>> {
+    struct RawModeGuard;
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+        }
+    }
+
+    let mut stderr = std::io::stderr();
+    stderr.write_all(prompt.as_bytes())?;
+    stderr.flush()?;
+
+    enable_raw_mode()?;
+    let _guard = RawModeGuard;
+
+    let mut pw = Zeroizing::new(String::new());
+    loop {
+        if let Event::Key(key) = event::read()? {
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                drop(_guard);
+                let _ = stderr.write_all(b"\r\n");
+                let _ = stderr.flush();
+                return Err(anyhow!("cancelled by user"));
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    drop(_guard);
+                    let _ = stderr.write_all(b"\r\n");
+                    let _ = stderr.flush();
+                    return Ok(pw);
+                }
+                KeyCode::Esc => {
+                    drop(_guard);
+                    let _ = stderr.write_all(b"\r\n");
+                    let _ = stderr.flush();
+                    return Err(anyhow!("cancelled by user"));
+                }
+                KeyCode::Backspace => {
+                    pw.pop();
+                }
+                KeyCode::Char(c) => {
+                    pw.push(c);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn authenticate_cli_sudo(err: anyhow::Error, ctx: &CliContext) -> Result<bool> {
+    if !matches!(
+        err.downcast_ref::<PrivilegeError>(),
+        Some(PrivilegeError::AuthRequired | PrivilegeError::AuthFailed(_))
+    ) {
+        return Err(err);
+    }
+
+    for _ in 0..3 {
+        let pw = if let Some(prompter) = &ctx.password_prompter {
+            prompter()?
+        } else if std::io::stdin().is_terminal() {
+            read_password_from_tty("[sudo] password for yanm: ")?
+        } else {
+            return Err(map_privilege_hint(err));
+        };
+
+        match ctx.privilege.verify_and_cache(pw).await {
+            Ok(()) => return Ok(true),
+            Err(PrivilegeError::AuthFailed(_)) => {
+                let mut stderr = std::io::stderr();
+                let _ = stderr.write_all(b"Sorry, try again.\n");
+                let _ = stderr.flush();
+            }
+            Err(other) => return Err(anyhow::Error::new(other)),
+        }
+    }
+
+    Err(anyhow!("sudo: 3 incorrect password attempts"))
+}
+
 pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> Result<String> {
     match cmd {
         CliCommand::Profile { cmd } => match cmd {
@@ -173,7 +278,7 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                 Ok(lines.join("\n"))
             }
             ProfileCmd::Apply { name, json } => {
-                let res = ctx
+                let res = match ctx
                     .profile_store
                     .apply_profile(
                         &name,
@@ -182,7 +287,21 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                         Some(&ctx.snapshots),
                     )
                     .await
-                    .map_err(map_privilege_hint)?;
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        authenticate_cli_sudo(e, ctx).await?;
+                        ctx.profile_store
+                            .apply_profile(
+                                &name,
+                                ctx.backend.as_deref(),
+                                &ctx.privilege,
+                                Some(&ctx.snapshots),
+                            )
+                            .await
+                            .map_err(map_privilege_hint)?
+                    }
+                };
                 if json {
                     return Ok(serde_json::to_string_pretty(&res)?);
                 }
@@ -195,11 +314,21 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
             }
         },
         CliCommand::Undo { json } => {
-            let mut guard = ctx.snapshots.lock().await;
-            let entry = guard
-                .undo(&*ctx.applier)
-                .await
-                .map_err(map_privilege_hint)?;
+            let entry = {
+                let mut guard = ctx.snapshots.lock().await;
+                guard.undo(&*ctx.applier).await
+            };
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    authenticate_cli_sudo(err, ctx).await?;
+                    let mut guard = ctx.snapshots.lock().await;
+                    guard
+                        .undo(&*ctx.applier)
+                        .await
+                        .map_err(map_privilege_hint)?
+                }
+            };
             if json {
                 return Ok(serde_json::to_string_pretty(&UndoRedoOutput {
                     action: "undo",
@@ -213,11 +342,21 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
             }
         }
         CliCommand::Redo { json } => {
-            let mut guard = ctx.snapshots.lock().await;
-            let entry = guard
-                .redo(&*ctx.applier)
-                .await
-                .map_err(map_privilege_hint)?;
+            let entry = {
+                let mut guard = ctx.snapshots.lock().await;
+                guard.redo(&*ctx.applier).await
+            };
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    authenticate_cli_sudo(err, ctx).await?;
+                    let mut guard = ctx.snapshots.lock().await;
+                    guard
+                        .redo(&*ctx.applier)
+                        .await
+                        .map_err(map_privilege_hint)?
+                }
+            };
             if json {
                 return Ok(serde_json::to_string_pretty(&UndoRedoOutput {
                     action: "redo",
@@ -253,7 +392,22 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                     ));
                 };
 
-                let payload = wifi_qr_payload(&target_ssid, sec, None, hidden);
+                let psk = if sec.requires_password() {
+                    if let Some(b) = &ctx.backend {
+                        b.get_wifi_psk(&target_ssid).await.ok().flatten()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let payload = wifi_qr_payload(
+                    &target_ssid,
+                    sec,
+                    psk.as_deref().map(String::as_str),
+                    hidden,
+                );
                 let lines = render_qr_lines(&payload, use_ascii)?;
                 Ok(format!(
                     "{}\nSSID: {} ({})\nPayload: {}",
@@ -396,6 +550,14 @@ pub(crate) mod test_helpers {
         fn check_portal(&self) -> NmFuture<'_, Result<Option<String>>> {
             Box::pin(async { Ok(None) })
         }
+
+        fn get_wifi_psk<'a>(
+            &'a self,
+            ssid: &'a str,
+        ) -> NmFuture<'a, Result<Option<zeroize::Zeroizing<String>>>> {
+            let psk = (ssid == "Office5G").then(|| zeroize::Zeroizing::new("pass1234".into()));
+            Box::pin(async move { Ok(psk) })
+        }
     }
 
     pub struct MockRunner;
@@ -499,6 +661,7 @@ mod tests {
             applier,
             profile_store: ProfileStore::new(dir.0.clone()),
             prober: Arc::new(MockProber),
+            password_prompter: None,
         };
         (ctx, backend)
     }
@@ -575,7 +738,118 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(qr_ascii.contains("WIFI:T:WPA;S:Office5G;;"));
+        assert!(qr_ascii.contains("WIFI:T:WPA;S:Office5G;P:pass1234;;"));
         assert!(qr_ascii.contains("##"));
+    }
+
+    #[tokio::test]
+    async fn cli_prompts_sudo_password_like_yay_without_polkit() {
+        use crate::core::privilege::{BoxFuture as PrivFuture, CommandOutput, PrivilegedRunner};
+        use crate::core::snapshot::{RiskLevel, StateDiff, SysctlDiff};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRunner {
+            sudo_calls: AtomicUsize,
+            pkexec_calls: AtomicUsize,
+        }
+        impl PrivilegedRunner for CountingRunner {
+            fn is_root(&self) -> bool {
+                false
+            }
+            fn run_direct<'a>(
+                &'a self,
+                _p: &'a str,
+                _a: &'a [&'a str],
+            ) -> PrivFuture<'a, std::result::Result<CommandOutput, PrivilegeError>> {
+                Box::pin(async { unreachable!() })
+            }
+            fn run_sudo<'a>(
+                &'a self,
+                pw: &'a str,
+                _p: &'a str,
+                _a: &'a [&'a str],
+            ) -> PrivFuture<'a, std::result::Result<CommandOutput, PrivilegeError>> {
+                self.sudo_calls.fetch_add(1, Ordering::SeqCst);
+                let ok = pw == "rightpw";
+                Box::pin(async move {
+                    if ok {
+                        Ok(CommandOutput {
+                            status_code: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        })
+                    } else {
+                        Err(PrivilegeError::AuthFailed("Sorry, try again.".into()))
+                    }
+                })
+            }
+            fn run_pkexec<'a>(
+                &'a self,
+                _p: &'a str,
+                _a: &'a [&'a str],
+            ) -> PrivFuture<'a, std::result::Result<CommandOutput, PrivilegeError>> {
+                self.pkexec_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { unreachable!("CLI must not invoke pkexec") })
+            }
+        }
+
+        let dir = temp_dir("yay_sudo");
+        let runner = Arc::new(CountingRunner {
+            sudo_calls: AtomicUsize::new(0),
+            pkexec_calls: AtomicUsize::new(0),
+        });
+        let priv_mgr = Arc::new(PrivilegeManager::with_runner(
+            Duration::from_secs(60),
+            runner.clone(),
+        ));
+        let applier: Arc<dyn SnapshotApplier> =
+            Arc::new(SystemSnapshotApplier::new(Arc::clone(&priv_mgr)));
+
+        let store = SnapshotStore::in_memory(10);
+        let prompt_attempts = Arc::new(AtomicUsize::new(0));
+        let pa = Arc::clone(&prompt_attempts);
+
+        let ctx = CliContext {
+            backend: None,
+            privilege: priv_mgr,
+            snapshots: Arc::new(Mutex::new(store)),
+            applier,
+            profile_store: ProfileStore::new(dir.0.clone()),
+            prober: Arc::new(MockProber),
+            password_prompter: Some(Arc::new(move || {
+                let n = pa.fetch_add(1, Ordering::SeqCst);
+                Ok(Zeroizing::new(if n == 0 {
+                    "wrong".into()
+                } else {
+                    "rightpw".into()
+                }))
+            })),
+        };
+
+        {
+            let mut s = ctx.snapshots.lock().await;
+            s.record(
+                "BBR",
+                RiskLevel::Low,
+                StateDiff {
+                    sysctl: vec![SysctlDiff {
+                        key: "net.ipv4.tcp_congestion_control".into(),
+                        before: Some("cubic".into()),
+                        after: Some("bbr".into()),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let out = execute(CliCommand::Undo { json: true }, false, &ctx)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["applied"], true);
+        assert_eq!(prompt_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(runner.pkexec_calls.load(Ordering::SeqCst), 0);
+        assert!(runner.sudo_calls.load(Ordering::SeqCst) >= 2);
     }
 }

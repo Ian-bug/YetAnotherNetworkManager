@@ -81,6 +81,10 @@ hint = "Tab:項目移動  Enter:開始  Esc:キャンセル (空パスワード=
 title = "802.1X エンタープライズ Wi-Fi (PEAP/TTLS)"
 hint = "Tab:項目移動  Space:PEAP/TTLS切替  Enter:接続  Esc:キャンセル"
 
+[hidden]
+title = "ステルス SSID へ接続 (Hidden SSID)"
+hint = "Tab:項目移動  Enter:接続  Esc:キャンセル (空パスワード=オープン)"
+
 [placeholder]
 phase2 = "差分スナップショット (Snapshot Undo/Redo) と 15秒自動ロールバックは Phase 2 で実装されます。"
 phase3_opt = "輻輳制御 (BBR)、キュー規律 (fq_codel/cake)、CachyOS プリセットは Phase 3 で実装されます。"
