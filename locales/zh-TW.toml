@@ -6,7 +6,7 @@ tab_diagnostics = "延遲診斷 (Diagnostics)"
 tab_history = "快照紀錄 (Snapshots)"
 
 [footer]
-hints = "Enter:連線/中斷  s:掃描  /:搜尋  q:QR碼  u:復原  r:重做  t:主題  L:語言  ?:說明  Q/Esc:離開"
+hints = "Enter:執行  H:熱點  b:測膨脹  P:寫入永久  u/r:復原/重做  t:主題  L:語言  ?:說明  Q:離開"
 filter_prompt = "篩選 SSID: "
 password_prompt = "輸入 %{ssid} 密碼 (Enter=連線, Esc=取消): "
 
@@ -56,6 +56,30 @@ prompt = "已套用高風險變更: %{desc}"
 countdown = "將於 %{secs} 秒後自動回滾 (Auto-Revert) — [y/Enter] 確認保留  [n/Esc] 立即回滾"
 confirmed = "已確認保留變更。"
 reverted = "未確認，已自動回滾至上一狀態！"
+
+[opt]
+live_title = "目前核心網路參數 (Live Kernel Sysctl)"
+presets_title = "優化預設集 (Enter: 暫時測試 Runtime | P: 永久寫入 /etc/sysctl.d/99-yanm.conf)"
+profiles_title = "可攜式設定檔 (Profiles ~/.config/yanm/profiles)"
+applied = "已套用 %{preset} (%{mode})"
+
+[diag]
+hops_title = "三跳延遲探測 (Gateway / WAN / DNS)"
+bloat_title = "5 秒緩衝膨脹測試 (Bufferbloat — 按 'b' 或 Enter 執行)"
+running = "正在執行 5 秒 Bufferbloat 負載測試..."
+idle = "閒置平均 (Idle)"
+loaded = "負載平均 (Loaded)"
+p95 = "負載 p95"
+delta = "膨脹差值 (Delta)"
+grade = "評級 (Grade)"
+
+[hotspot]
+title = "啟動 Wi-Fi 熱點 (Hotspot AP + NAT)"
+hint = "Tab:切換欄位  Enter:啟動熱點  Esc:取消（密碼留空為開放網路）"
+
+[enterprise]
+title = "802.1X 企業網路驗證 (PEAP/TTLS)"
+hint = "Tab:切換欄位  Space:切換 PEAP/TTLS  Enter:連線  Esc:取消"
 
 [placeholder]
 phase2 = "差異快照還原 (Snapshot Undo/Redo) 與 15 秒安全回滾將於 Phase 2 實作。"

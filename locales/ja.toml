@@ -6,7 +6,7 @@ tab_diagnostics = "通信診断 (Diagnostics)"
 tab_history = "履歴 (Snapshots)"
 
 [footer]
-hints = "Enter:接続/切断  s:スキャン  /:検索  q:QR  u:元に戻す  r:やり直す  t:テーマ  L:言語  ?:ヘルプ  Q/Esc:終了"
+hints = "Enter:実行  H:AP  b:Bloat  P:永続化  u/r:Undo/Redo  t:テーマ  L:言語  ?:ヘルプ  Q:終了"
 filter_prompt = "SSID 検索: "
 password_prompt = "%{ssid} のパスワード (Enter=接続, Esc=キャンセル): "
 
@@ -56,6 +56,30 @@ prompt = "高リスク変更を適用しました: %{desc}"
 countdown = "%{secs} 秒後に自動ロールバック (Auto-Revert) — [y/Enter] 確定  [n/Esc] 今すぐ戻す"
 confirmed = "変更を確定しました。"
 reverted = "未確認のため直前の状態へ自動ロールバックしました！"
+
+[opt]
+live_title = "現在のカーネル設定 (Live Kernel Sysctl)"
+presets_title = "最適化プリセット (Enter: 一時適用 Runtime | P: 永続化 /etc/sysctl.d/99-yanm.conf)"
+profiles_title = "ポータブルプロファイル (Profiles ~/.config/yanm/profiles)"
+applied = "%{preset} を適用しました (%{mode})"
+
+[diag]
+hops_title = "3ホップ遅延プローブ (Gateway / WAN / DNS)"
+bloat_title = "5秒 Bufferbloat 負荷テスト ('b' または Enter で実行)"
+running = "5秒 Bufferbloat テスト実行中..."
+idle = "無負荷平均 (Idle)"
+loaded = "負荷時平均 (Loaded)"
+p95 = "負荷時 p95"
+delta = "遅延増加 (Delta)"
+grade = "評価 (Grade)"
+
+[hotspot]
+title = "Wi-Fi ホットスポット開始 (AP + NAT)"
+hint = "Tab:項目移動  Enter:開始  Esc:キャンセル (空パスワード=オープンAP)"
+
+[enterprise]
+title = "802.1X エンタープライズ Wi-Fi (PEAP/TTLS)"
+hint = "Tab:項目移動  Space:PEAP/TTLS切替  Enter:接続  Esc:キャンセル"
 
 [placeholder]
 phase2 = "差分スナップショット (Snapshot Undo/Redo) と 15秒自動ロールバックは Phase 2 で実装されます。"

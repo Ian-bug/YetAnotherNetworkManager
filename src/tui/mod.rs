@@ -172,6 +172,26 @@ mod tests {
                 "revert.title",
                 "missing revert.title for {loc}"
             );
+            assert_ne!(
+                tr("opt.live_title"),
+                "opt.live_title",
+                "missing opt.live_title for {loc}"
+            );
+            assert_ne!(
+                tr("diag.hops_title"),
+                "diag.hops_title",
+                "missing diag.hops_title for {loc}"
+            );
+            assert_ne!(
+                tr("hotspot.title"),
+                "hotspot.title",
+                "missing hotspot.title for {loc}"
+            );
+            assert_ne!(
+                tr("enterprise.title"),
+                "enterprise.title",
+                "missing enterprise.title for {loc}"
+            );
         }
         rust_i18n::set_locale(&prev);
     }

@@ -1,4 +1,6 @@
-use crate::core::nm_dbus::dbm_to_bars;
+use crate::core::diagnostics::HopLatency;
+use crate::core::nm_dbus::{EapMethod, dbm_to_bars};
+use crate::core::optimizer::OptimizerPreset;
 use crate::core::snapshot::{RiskLevel, SAFE_REVERT_SECS};
 use crate::tui::app::{App, InputMode, Modal};
 use crate::tui::{fit_display_width, tr};
@@ -31,8 +33,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
     draw_header(frame, app, chunks[0]);
     match app.active_tab {
         0 => draw_connections(frame, app, chunks[1]),
-        1 => draw_placeholder(frame, app, chunks[1], &tr("placeholder.phase3_opt")),
-        2 => draw_placeholder(frame, app, chunks[1], &tr("placeholder.phase3_diag")),
+        1 => draw_optimizer(frame, app, chunks[1]),
+        2 => draw_diagnostics(frame, app, chunks[1]),
         _ => draw_history(frame, app, chunks[1]),
     }
     draw_footer(frame, app, chunks[2]);
@@ -45,6 +47,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             subtitle,
         } => draw_qr_modal(frame, app, title, lines, subtitle),
         Modal::Password { ssid, buffer } => draw_password_modal(frame, app, ssid, buffer),
+        Modal::Enterprise {
+            ssid,
+            eap,
+            identity,
+            password,
+            focus_field,
+        } => draw_enterprise_modal(frame, app, ssid, *eap, identity, password, *focus_field),
+        Modal::Hotspot {
+            ssid,
+            password,
+            focus_field,
+        } => draw_hotspot_modal(frame, app, ssid, password, *focus_field),
         Modal::SudoPassword { buffer, error } => {
             draw_sudo_modal(frame, app, buffer, error.as_deref())
         }
@@ -57,6 +71,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             draw_safe_revert_modal(frame, app, description, secs);
         }
         Modal::Help => draw_help_modal(frame, app),
+    }
+}
+
+fn fmt_hop_compact(label: &str, hop: &HopLatency) -> String {
+    match hop.rtt_ms {
+        Some(ms) => format!("{label}:{ms:.0}ms"),
+        None => format!("{label}:--"),
     }
 }
 
@@ -78,13 +99,21 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         String::new()
     };
 
+    let hop_bar = format!(
+        " | {} {} {}",
+        fmt_hop_compact("GW", &app.diagnostics.gateway),
+        fmt_hop_compact("WAN", &app.diagnostics.wan),
+        fmt_hop_compact("DNS", &app.diagnostics.dns),
+    );
+
     let header_title = format!(
-        " {} {} | Theme: {} | Lang: {}{} ",
+        " {} {} | {} | {}{}{} ",
         app.icons.wifi,
         tr("app.title"),
         theme.name,
         &*rust_i18n::locale(),
-        sudo_badge
+        sudo_badge,
+        hop_bar
     );
 
     let tabs = Tabs::new(titles)
@@ -233,6 +262,229 @@ fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(table, area);
 }
 
+fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let theme = app.current_theme();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Min(7),
+            Constraint::Length(5),
+        ])
+        .split(area);
+
+    let t = &app.tuning_status;
+    let live_text = format!(
+        "CC: {}  |  qdisc: {}  |  TFO: {}  |  rmem_max: {}  |  99-yanm.conf: {}",
+        t.congestion_control,
+        t.default_qdisc,
+        t.tcp_fastopen,
+        t.rmem_max,
+        if t.persistent_conf_exists {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    let live_p = Paragraph::new(live_text)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border))
+                .title(Span::styled(
+                    format!(" {} ", tr("opt.live_title")),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+        )
+        .style(Style::default().fg(theme.fg))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(live_p, chunks[0]);
+
+    let presets = OptimizerPreset::all();
+    let desc_width = area.width.saturating_sub(36).max(20) as usize;
+    let rows: Vec<Row<'_>> = presets
+        .iter()
+        .enumerate()
+        .map(|(idx, preset)| {
+            let selected = idx == app.optimizer_selected;
+            let marker = if selected { app.icons.connected } else { " " };
+            let style = if selected {
+                Style::default()
+                    .bg(theme.surface)
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            Row::new(vec![
+                Cell::from(marker),
+                Cell::from(fit_display_width(preset.display_name(), 24)),
+                Cell::from(fit_display_width(preset.description(), desc_width)),
+            ])
+            .style(style)
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(2),
+            Constraint::Length(24),
+            Constraint::Min(20),
+        ],
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border))
+            .title(Span::styled(
+                format!(" {} ", tr("opt.presets_title")),
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            )),
+    );
+    frame.render_widget(table, chunks[1]);
+
+    let profile_names = if app.profiles.is_empty() {
+        "none".to_string()
+    } else {
+        app.profiles
+            .iter()
+            .take(6)
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let prof_p = Paragraph::new(format!(
+        "{} profile(s): {profile_names}",
+        app.profiles.len()
+    ))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border))
+            .title(Span::styled(
+                format!(" {} ", tr("opt.profiles_title")),
+                Style::default().fg(theme.muted),
+            )),
+    )
+    .style(Style::default().fg(theme.muted))
+    .wrap(Wrap { trim: true });
+    frame.render_widget(prof_p, chunks[2]);
+}
+
+fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let theme = app.current_theme();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(6)])
+        .split(area);
+
+    let d = &app.diagnostics;
+    let hop_row = |name: &str, hop: &HopLatency| {
+        let rtt_str = hop
+            .rtt_ms
+            .map(|ms| format!("{ms:.2} ms"))
+            .unwrap_or_else(|| hop.error.clone().unwrap_or_else(|| "--".into()));
+        let color = match hop.rtt_ms {
+            Some(ms) if ms < 25.0 => theme.success,
+            Some(ms) if ms < 80.0 => theme.warning,
+            Some(_) => theme.error,
+            None => theme.muted,
+        };
+        Row::new(vec![
+            Cell::from(fit_display_width(name, 14)),
+            Cell::from(fit_display_width(&hop.target, 26)),
+            Cell::from(fit_display_width(&rtt_str, 24)),
+        ])
+        .style(Style::default().fg(color))
+    };
+
+    let hops_table = Table::new(
+        vec![
+            hop_row("Gateway", &d.gateway),
+            hop_row("WAN", &d.wan),
+            hop_row("DNS", &d.dns),
+        ],
+        [
+            Constraint::Length(14),
+            Constraint::Length(26),
+            Constraint::Min(24),
+        ],
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.border))
+            .title(Span::styled(
+                format!(" {} ", tr("diag.hops_title")),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+    );
+    frame.render_widget(hops_table, chunks[0]);
+
+    let bloat_body = if app.bufferbloat_running {
+        vec![Line::from(Span::styled(
+            tr("diag.running"),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ))]
+    } else if let Some(b) = &app.bufferbloat_result {
+        let grade_color = match b.grade.as_str() {
+            "A+" | "A" => theme.success,
+            "B" | "C" => theme.warning,
+            _ => theme.error,
+        };
+        vec![
+            Line::from(format!(
+                "{}: {:.1} ms ({} samples)  |  {}: {:.1} ms ({} samples)",
+                tr("diag.idle"),
+                b.idle_avg_ms,
+                b.samples_idle,
+                tr("diag.loaded"),
+                b.loaded_avg_ms,
+                b.samples_loaded
+            )),
+            Line::from(format!(
+                "{}: {:.1} ms  |  {}: +{:.1} ms",
+                tr("diag.p95"),
+                b.loaded_p95_ms,
+                tr("diag.delta"),
+                b.bloat_delta_ms
+            )),
+            Line::from(Span::styled(
+                format!("{}: {}", tr("diag.grade"), b.grade),
+                Style::default()
+                    .fg(grade_color)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            tr("diag.bloat_title"),
+            Style::default().fg(theme.muted),
+        ))]
+    };
+
+    let bloat_p = Paragraph::new(bloat_body)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border))
+                .title(Span::styled(
+                    format!(" {} ", tr("diag.bloat_title")),
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                )),
+        )
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true });
+    frame.render_widget(bloat_p, chunks[1]);
+}
+
 fn draw_history(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.current_theme();
     let title = format!(" {} ({}) ", tr("app.tab_history"), tr("history.hints"));
@@ -335,20 +587,6 @@ fn format_unix_hms(secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}Z")
 }
 
-fn draw_placeholder(frame: &mut Frame<'_>, app: &App, area: Rect, message: &str) {
-    let theme = app.current_theme();
-    let p = Paragraph::new(message)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border)),
-        )
-        .style(Style::default().fg(theme.muted))
-        .alignment(Alignment::Center)
-        .wrap(Wrap { trim: true });
-    frame.render_widget(p, area);
-}
-
 fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.current_theme();
     let (content, fg) = match app.input_mode {
@@ -446,6 +684,130 @@ fn draw_password_modal(
                 .title(format!(" {} {prompt} ", app.icons.lock)),
         )
         .style(Style::default().fg(theme.warning));
+    frame.render_widget(p, area);
+}
+
+fn draw_enterprise_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    ssid: &str,
+    eap: EapMethod,
+    identity: &str,
+    password: &Zeroizing<String>,
+    focus_field: usize,
+) {
+    let theme = app.current_theme();
+    let area = centered_rect(68, 8, frame.area());
+    frame.render_widget(Clear, area);
+
+    let masked = "*".repeat(password.chars().count());
+    let field_style = |idx: usize| {
+        if focus_field == idx {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        }
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("SSID: {ssid}"),
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(Span::styled(
+            format!("EAP Method: [{}]", eap.label()),
+            field_style(0),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Identity: {}{}",
+                identity,
+                if focus_field == 1 { "_" } else { "" }
+            ),
+            field_style(1),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Password: {}{}",
+                masked,
+                if focus_field == 2 { "_" } else { "" }
+            ),
+            field_style(2),
+        )),
+        Line::from(Span::styled(
+            tr("enterprise.hint"),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.surface).fg(theme.fg))
+                .title(format!(" {} {} ", app.icons.lock, tr("enterprise.title"))),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(p, area);
+}
+
+fn draw_hotspot_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    ssid: &str,
+    password: &Zeroizing<String>,
+    focus_field: usize,
+) {
+    let theme = app.current_theme();
+    let area = centered_rect(68, 7, frame.area());
+    frame.render_widget(Clear, area);
+
+    let masked = "*".repeat(password.chars().count());
+    let field_style = |idx: usize| {
+        if focus_field == idx {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        }
+    };
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "Hotspot SSID: {}{}",
+                ssid,
+                if focus_field == 0 { "_" } else { "" }
+            ),
+            field_style(0),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "WPA2 Password (>=8 chars): {}{}",
+                masked,
+                if focus_field == 1 { "_" } else { "" }
+            ),
+            field_style(1),
+        )),
+        Line::from(Span::styled(
+            tr("hotspot.hint"),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.surface).fg(theme.fg))
+                .title(format!(" {} {} ", app.icons.wifi, tr("hotspot.title"))),
+        )
+        .wrap(Wrap { trim: true });
     frame.render_widget(p, area);
 }
 

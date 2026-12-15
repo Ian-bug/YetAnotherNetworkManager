@@ -6,7 +6,7 @@ tab_diagnostics = "Diagnostics (Ping/Bufferbloat)"
 tab_history = "History (Snapshots)"
 
 [footer]
-hints = "Enter:Connect/Disconnect  s:Scan  /:Filter  q:QR  u:Undo  r:Redo  t:Theme  L:Lang  ?:Help  Q/Esc:Quit"
+hints = "Enter:Action  H:Hotspot  b:Bloat  P:Persist  u/r:Undo/Redo  t:Theme  L:Lang  ?:Help  Q:Quit"
 filter_prompt = "Filter SSID: "
 password_prompt = "Password for %{ssid} (Enter=Connect, Esc=Cancel): "
 
@@ -56,6 +56,30 @@ prompt = "High-risk change applied: %{desc}"
 countdown = "Auto-reverting in %{secs}s unless confirmed — [y/Enter] Keep  [n/Esc] Revert Now"
 confirmed = "Change confirmed and kept."
 reverted = "Auto-reverted to previous snapshot!"
+
+[opt]
+live_title = "Live Kernel Network State"
+presets_title = "Optimizer Presets (Enter: Runtime Test | P: Persistent /etc/sysctl.d/99-yanm.conf)"
+profiles_title = "Portable Profiles (~/.config/yanm/profiles)"
+applied = "Applied %{preset} (%{mode})"
+
+[diag]
+hops_title = "3-Hop Latency Probe (Gateway / WAN / DNS)"
+bloat_title = "5s Bufferbloat Load Test (press 'b' or Enter to run)"
+running = "Running 5-second Bufferbloat load test..."
+idle = "Idle Avg"
+loaded = "Loaded Avg"
+p95 = "Loaded p95"
+delta = "Bloat Delta"
+grade = "Grade"
+
+[hotspot]
+title = "Start Wi-Fi Hotspot (AP + NAT)"
+hint = "Tab:Field  Enter:Start Hotspot  Esc:Cancel (empty password = Open AP)"
+
+[enterprise]
+title = "802.1X Enterprise Wi-Fi (PEAP/TTLS)"
+hint = "Tab:Field  Space:Toggle PEAP/TTLS  Enter:Connect  Esc:Cancel"
 
 [placeholder]
 phase2 = "Snapshot Undo/Redo & Safe Revert arrives in Phase 2."

@@ -3,9 +3,11 @@ use qrcode::{EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::net::Ipv4Addr;
 use std::pin::Pin;
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zeroize::Zeroizing;
 
 const NM_DEST: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -67,6 +69,89 @@ pub struct AccessPoint {
     pub active_conn_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EapMethod {
+    Peap,
+    Ttls,
+}
+
+impl EapMethod {
+    pub fn as_nm_str(self) -> &'static str {
+        match self {
+            Self::Peap => "peap",
+            Self::Ttls => "ttls",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Peap => "PEAP",
+            Self::Ttls => "TTLS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnterpriseCredentials {
+    pub eap: EapMethod,
+    pub identity: String,
+    pub password: Zeroizing<String>,
+    pub phase2_auth: String,
+}
+
+pub fn validate_enterprise_creds(creds: &EnterpriseCredentials) -> Result<()> {
+    if creds.identity.trim().is_empty() {
+        return Err(anyhow!("802.1X identity cannot be empty"));
+    }
+    if creds.password.is_empty() {
+        return Err(anyhow!("802.1X password cannot be empty"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotspotConfig {
+    pub ssid: String,
+    pub password: String,
+    pub band: Option<String>,
+}
+
+impl HotspotConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.ssid.trim().is_empty() {
+            return Err(anyhow!("hotspot SSID cannot be empty"));
+        }
+        if !self.password.is_empty() && self.password.chars().count() < 8 {
+            return Err(anyhow!(
+                "WPA2 hotspot password must be at least 8 characters (or empty for open)"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn qr_payload(&self) -> String {
+        let sec = if self.password.is_empty() {
+            WifiSecurity::Open
+        } else {
+            WifiSecurity::Wpa2
+        };
+        wifi_qr_payload(&self.ssid, sec, Some(&self.password), false)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedNmProfile {
+    pub uuid: String,
+    pub name: String,
+    pub conn_type: String,
+    pub ssid: Option<String>,
+    pub interface_name: Option<String>,
+    pub ipv4_method: Option<String>,
+    pub ipv4_address: Option<String>,
+    pub ipv4_gateway: Option<String>,
+    pub ipv4_dns: Vec<String>,
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait NetworkBackend: Send + Sync {
@@ -78,6 +163,44 @@ pub trait NetworkBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<()>>;
     fn disconnect_wifi<'a>(&'a self, ap: &'a AccessPoint) -> BoxFuture<'a, Result<()>>;
     fn check_portal(&self) -> BoxFuture<'_, Result<Option<String>>>;
+
+    fn connect_enterprise<'a>(
+        &'a self,
+        _ap: &'a AccessPoint,
+        creds: &'a EnterpriseCredentials,
+    ) -> BoxFuture<'a, Result<()>> {
+        let res = validate_enterprise_creds(creds);
+        Box::pin(async move {
+            res?;
+            Err(anyhow!("802.1X enterprise not supported by backend"))
+        })
+    }
+
+    fn connect_hidden<'a>(
+        &'a self,
+        _device_path: &'a str,
+        _ssid: &'a str,
+        _security: WifiSecurity,
+        _password: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Err(anyhow!("hidden SSID not supported by backend")) })
+    }
+
+    fn start_hotspot<'a>(&'a self, cfg: &'a HotspotConfig) -> BoxFuture<'a, Result<String>> {
+        let res = cfg.validate().map(|()| cfg.qr_payload());
+        Box::pin(async move {
+            let _qr = res?;
+            Err(anyhow!("hotspot not supported by backend"))
+        })
+    }
+
+    fn list_saved_profiles(&self) -> BoxFuture<'_, Result<Vec<SavedNmProfile>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn detect_wifi_interface(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Convert NM 0..=100 quality percentage to approximate dBm (-100 to -30 dBm).
@@ -197,6 +320,10 @@ pub fn render_qr_lines(payload: &str, ascii_only: bool) -> Result<Vec<String>> {
         }
     }
     Ok(lines)
+}
+
+pub fn portal_qr_lines(url: &str, ascii_only: bool) -> Result<Vec<String>> {
+    render_qr_lines(url, ascii_only)
 }
 
 /// Deduplicate same-SSID BSSIDs: keep connected AP or strongest signal.
@@ -497,9 +624,270 @@ impl NetworkBackend for ZbusNmBackend {
             }
         })
     }
+
+    fn connect_enterprise<'a>(
+        &'a self,
+        ap: &'a AccessPoint,
+        creds: &'a EnterpriseCredentials,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            validate_enterprise_creds(creds)?;
+
+            let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
+
+            let mut conn_sec = HashMap::new();
+            conn_sec.insert("type", Value::from("802-11-wireless"));
+            conn_sec.insert("id", Value::from(ap.ssid.as_str()));
+            settings.insert("connection", conn_sec);
+
+            let mut wifi_sec = HashMap::new();
+            wifi_sec.insert("ssid", Value::from(ap.ssid.as_bytes().to_vec()));
+            wifi_sec.insert("mode", Value::from("infrastructure"));
+            if ap.hidden {
+                wifi_sec.insert("hidden", Value::from(true));
+            }
+            settings.insert("802-11-wireless", wifi_sec);
+
+            let mut wsec = HashMap::new();
+            wsec.insert("key-mgmt", Value::from("wpa-eap"));
+            settings.insert("802-11-wireless-security", wsec);
+
+            let mut eap_sec = HashMap::new();
+            eap_sec.insert("eap", Value::from(vec![creds.eap.as_nm_str()]));
+            eap_sec.insert("identity", Value::from(creds.identity.as_str()));
+            eap_sec.insert("password", Value::from(creds.password.as_str()));
+            let p2 = if creds.phase2_auth.trim().is_empty() {
+                "mschapv2"
+            } else {
+                creds.phase2_auth.trim()
+            };
+            eap_sec.insert("phase2-auth", Value::from(p2));
+            settings.insert("802-1x", eap_sec);
+
+            let dev = OwnedObjectPath::try_from(ap.device_path.as_str())?;
+            let spec = OwnedObjectPath::try_from(ap.ap_path.as_str())?;
+            self.conn
+                .call_method(
+                    Some(NM_DEST),
+                    NM_PATH,
+                    Some(NM_IFACE),
+                    "AddAndActivateConnection",
+                    &(settings, dev, spec),
+                )
+                .await
+                .context("AddAndActivateConnection (802.1X) failed")?;
+            Ok(())
+        })
+    }
+
+    fn connect_hidden<'a>(
+        &'a self,
+        device_path: &'a str,
+        ssid: &'a str,
+        security: WifiSecurity,
+        password: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if ssid.trim().is_empty() {
+                return Err(anyhow!("hidden SSID cannot be empty"));
+            }
+            let ap = AccessPoint {
+                ssid: ssid.to_string(),
+                bssid: String::new(),
+                strength: 0,
+                dbm: -100,
+                frequency: 0,
+                security,
+                connected: false,
+                saved: false,
+                hidden: true,
+                ap_path: "/".to_string(),
+                device_path: device_path.to_string(),
+                active_conn_path: None,
+            };
+            self.connect_wifi(&ap, password).await
+        })
+    }
+
+    fn start_hotspot<'a>(&'a self, cfg: &'a HotspotConfig) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            cfg.validate()?;
+            let dev_path = self
+                .first_wifi_device_path()
+                .await?
+                .ok_or_else(|| anyhow!("no Wi-Fi device found for hotspot"))?;
+
+            let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
+
+            let mut conn_sec = HashMap::new();
+            conn_sec.insert("type", Value::from("802-11-wireless"));
+            conn_sec.insert("id", Value::from(format!("yanm-hotspot-{}", cfg.ssid)));
+            conn_sec.insert("autoconnect", Value::from(false));
+            settings.insert("connection", conn_sec);
+
+            let mut wifi_sec = HashMap::new();
+            wifi_sec.insert("ssid", Value::from(cfg.ssid.as_bytes().to_vec()));
+            wifi_sec.insert("mode", Value::from("ap"));
+            if let Some(band) = &cfg.band {
+                wifi_sec.insert("band", Value::from(band.as_str()));
+            }
+            settings.insert("802-11-wireless", wifi_sec);
+
+            if !cfg.password.is_empty() {
+                let mut wsec = HashMap::new();
+                wsec.insert("key-mgmt", Value::from("wpa-psk"));
+                wsec.insert("psk", Value::from(cfg.password.as_str()));
+                settings.insert("802-11-wireless-security", wsec);
+            }
+
+            let mut ipv4 = HashMap::new();
+            ipv4.insert("method", Value::from("shared"));
+            settings.insert("ipv4", ipv4);
+
+            let mut ipv6 = HashMap::new();
+            ipv6.insert("method", Value::from("ignore"));
+            settings.insert("ipv6", ipv6);
+
+            let spec = OwnedObjectPath::try_from("/")?;
+            self.conn
+                .call_method(
+                    Some(NM_DEST),
+                    NM_PATH,
+                    Some(NM_IFACE),
+                    "AddAndActivateConnection",
+                    &(settings, dev_path, spec),
+                )
+                .await
+                .context("AddAndActivateConnection (hotspot) failed")?;
+            Ok(cfg.qr_payload())
+        })
+    }
+
+    fn list_saved_profiles(&self) -> BoxFuture<'_, Result<Vec<SavedNmProfile>>> {
+        Box::pin(async move {
+            let paths: Vec<OwnedObjectPath> = self
+                .conn
+                .call_method(
+                    Some(NM_DEST),
+                    "/org/freedesktop/NetworkManager/Settings",
+                    Some("org.freedesktop.NetworkManager.Settings"),
+                    "ListConnections",
+                    &(),
+                )
+                .await
+                .context("Settings.ListConnections failed")?
+                .body()
+                .deserialize()?;
+
+            let mut out = Vec::new();
+            for path in paths {
+                let Ok(reply) = self
+                    .conn
+                    .call_method(
+                        Some(NM_DEST),
+                        path.as_str(),
+                        Some("org.freedesktop.NetworkManager.Settings.Connection"),
+                        "GetSettings",
+                        &(),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(settings) = reply
+                    .body()
+                    .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
+                else {
+                    continue;
+                };
+
+                let Some(conn) = settings.get("connection") else {
+                    continue;
+                };
+                let uuid = get_str_prop(conn, "uuid").unwrap_or_default();
+                let name = get_str_prop(conn, "id").unwrap_or_else(|| uuid.clone());
+                let conn_type = get_str_prop(conn, "type").unwrap_or_default();
+                let interface_name = get_str_prop(conn, "interface-name");
+
+                let ssid = settings
+                    .get("802-11-wireless")
+                    .and_then(|w| w.get("ssid"))
+                    .and_then(|v| v.try_clone().ok())
+                    .and_then(|v| Vec::<u8>::try_from(v).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned());
+
+                let ipv4 = settings.get("ipv4");
+                let ipv4_method = ipv4.and_then(|s| get_str_prop(s, "method"));
+                let ipv4_gateway = ipv4.and_then(|s| get_str_prop(s, "gateway"));
+                let ipv4_dns = ipv4
+                    .and_then(|s| s.get("dns"))
+                    .and_then(|v| v.try_clone().ok())
+                    .and_then(|v| Vec::<u32>::try_from(v).ok())
+                    .map(|list| {
+                        list.into_iter()
+                            .map(|raw| Ipv4Addr::from(u32::from_be(raw)).to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                out.push(SavedNmProfile {
+                    uuid,
+                    name,
+                    conn_type,
+                    ssid,
+                    interface_name,
+                    ipv4_method,
+                    ipv4_address: None,
+                    ipv4_gateway,
+                    ipv4_dns,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn detect_wifi_interface(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move {
+            let Some(dev_path) = self.first_wifi_device_path().await? else {
+                return Ok(None);
+            };
+            let iface: String = self
+                .get_prop(dev_path.as_str(), NM_DEV_IFACE, "Interface")
+                .await
+                .unwrap_or_default();
+            Ok(if iface.is_empty() { None } else { Some(iface) })
+        })
+    }
+}
+
+fn get_str_prop(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(|v| v.try_clone().ok())
+        .and_then(|v| String::try_from(v).ok())
 }
 
 impl ZbusNmBackend {
+    async fn first_wifi_device_path(&self) -> Result<Option<OwnedObjectPath>> {
+        let devices: Vec<OwnedObjectPath> = self
+            .conn
+            .call_method(Some(NM_DEST), NM_PATH, Some(NM_IFACE), "GetDevices", &())
+            .await
+            .context("NetworkManager.GetDevices failed")?
+            .body()
+            .deserialize()?;
+
+        for dev_path in devices {
+            let dev_type: u32 = self
+                .get_prop(dev_path.as_str(), NM_DEV_IFACE, "DeviceType")
+                .await
+                .unwrap_or(0);
+            if dev_type == NM_DEVICE_TYPE_WIFI {
+                return Ok(Some(dev_path));
+            }
+        }
+        Ok(None)
+    }
+
     async fn list_saved_wifi_profiles(&self) -> Result<Vec<(OwnedObjectPath, Vec<u8>)>> {
         let paths: Vec<OwnedObjectPath> = self
             .conn
@@ -686,5 +1074,63 @@ mod tests {
         backend.disconnect_wifi(&after_conn[0]).await.unwrap();
         let after_disc = backend.scan_wifi().await.unwrap();
         assert!(!after_disc[0].connected);
+    }
+
+    #[test]
+    fn hotspot_config_validation_and_qr() {
+        let bad_empty = HotspotConfig {
+            ssid: "   ".into(),
+            password: String::new(),
+            band: None,
+        };
+        assert!(bad_empty.validate().is_err());
+
+        let bad_short = HotspotConfig {
+            ssid: "MyAP".into(),
+            password: "short".into(),
+            band: None,
+        };
+        assert!(bad_short.validate().is_err());
+
+        let valid_open = HotspotConfig {
+            ssid: "GuestAP".into(),
+            password: String::new(),
+            band: Some("bg".into()),
+        };
+        assert!(valid_open.validate().is_ok());
+        assert_eq!(valid_open.qr_payload(), "WIFI:T:nopass;S:GuestAP;;");
+
+        let valid_wpa2 = HotspotConfig {
+            ssid: "YanmAP".into(),
+            password: "strongpassword".into(),
+            band: Some("a".into()),
+        };
+        assert!(valid_wpa2.validate().is_ok());
+        assert_eq!(
+            valid_wpa2.qr_payload(),
+            "WIFI:T:WPA;S:YanmAP;P:strongpassword;;"
+        );
+    }
+
+    #[test]
+    fn enterprise_validation_and_portal_qr() {
+        let missing_id = EnterpriseCredentials {
+            eap: EapMethod::Peap,
+            identity: "".into(),
+            password: Zeroizing::new("pw".into()),
+            phase2_auth: "mschapv2".into(),
+        };
+        assert!(validate_enterprise_creds(&missing_id).is_err());
+
+        let valid_ttls = EnterpriseCredentials {
+            eap: EapMethod::Ttls,
+            identity: "user@corp.example".into(),
+            password: Zeroizing::new("hunter2".into()),
+            phase2_auth: "pap".into(),
+        };
+        assert!(validate_enterprise_creds(&valid_ttls).is_ok());
+
+        let lines = portal_qr_lines("http://nmcheck.gnome.org/", true).unwrap();
+        assert!(!lines.is_empty());
     }
 }
