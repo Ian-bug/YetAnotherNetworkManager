@@ -615,7 +615,7 @@ impl App {
                     }
                 }
             });
-        } else if ap.security.requires_password() {
+        } else if ap.security.requires_password() && !ap.saved {
             self.input_mode = InputMode::Password;
             self.modal = Modal::Password {
                 ssid: ap.ssid,
@@ -951,6 +951,7 @@ mod tests {
                 frequency: 5180,
                 security: WifiSecurity::Wpa3,
                 connected: true,
+                saved: true,
                 hidden: false,
                 ap_path: "/ap/1".into(),
                 device_path: "/dev/1".into(),
@@ -964,6 +965,7 @@ mod tests {
                 frequency: 2412,
                 security: WifiSecurity::Wpa2,
                 connected: false,
+                saved: false,
                 hidden: false,
                 ap_path: "/ap/2".into(),
                 device_path: "/dev/1".into(),
@@ -1080,5 +1082,90 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         assert!(matches!(app.modal, Modal::None));
         assert!(app.safe_revert.is_none());
+    }
+
+    #[tokio::test]
+    async fn saved_wifi_connects_without_password_prompt() {
+        struct RecordingBackend {
+            calls: StdMutex<Vec<(String, Option<String>)>>,
+        }
+        impl NetworkBackend for RecordingBackend {
+            fn scan_wifi(&self) -> crate::core::nm_dbus::BoxFuture<'_, Result<Vec<AccessPoint>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn connect_wifi<'a>(
+                &'a self,
+                ap: &'a AccessPoint,
+                password: Option<&'a str>,
+            ) -> crate::core::nm_dbus::BoxFuture<'a, Result<()>> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((ap.ssid.clone(), password.map(str::to_string)));
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect_wifi<'a>(
+                &'a self,
+                _ap: &'a AccessPoint,
+            ) -> crate::core::nm_dbus::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn check_portal(&self) -> crate::core::nm_dbus::BoxFuture<'_, Result<Option<String>>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let backend = Arc::new(RecordingBackend {
+            calls: StdMutex::new(Vec::new()),
+        });
+        let mut app = App::new_in_memory(Some(backend.clone()), true, test_privilege());
+        app.networks = vec![
+            AccessPoint {
+                ssid: "SavedNet".into(),
+                bssid: "00:11:22:33:44:01".into(),
+                strength: 80,
+                dbm: -44,
+                frequency: 5180,
+                security: WifiSecurity::Wpa2,
+                connected: false,
+                saved: true,
+                hidden: false,
+                ap_path: "/ap/saved".into(),
+                device_path: "/dev/1".into(),
+                active_conn_path: None,
+            },
+            AccessPoint {
+                ssid: "NewNet".into(),
+                bssid: "00:11:22:33:44:02".into(),
+                strength: 70,
+                dbm: -51,
+                frequency: 2412,
+                security: WifiSecurity::Wpa3,
+                connected: false,
+                saved: false,
+                hidden: false,
+                ap_path: "/ap/new".into(),
+                device_path: "/dev/1".into(),
+                active_conn_path: None,
+            },
+        ];
+
+        // Saved AP: Enter connects directly without password modal
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        let ev = tokio::time::timeout(Duration::from_secs(1), app.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_bg_event(ev);
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            vec![("SavedNet".into(), None)]
+        );
+
+        // Unsaved AP: Enter opens password modal
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::Password { .. }));
     }
 }

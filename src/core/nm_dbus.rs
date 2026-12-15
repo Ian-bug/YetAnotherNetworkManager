@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use qrcode::{EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use zbus::Connection;
@@ -60,6 +60,7 @@ pub struct AccessPoint {
     pub frequency: u32,
     pub security: WifiSecurity,
     pub connected: bool,
+    pub saved: bool,
     pub hidden: bool,
     pub ap_path: String,
     pub device_path: String,
@@ -270,6 +271,7 @@ impl NetworkBackend for ZbusNmBackend {
                 .body()
                 .deserialize()?;
 
+            let saved_ssids = self.list_saved_wifi_ssids().await;
             let mut results = Vec::new();
             for dev_path in devices {
                 let dev_str = dev_path.as_str();
@@ -352,6 +354,7 @@ impl NetworkBackend for ZbusNmBackend {
                         .unwrap_or(0);
 
                     let connected = !active_ap.is_empty() && active_ap != "/" && active_ap == ap_str;
+                    let saved = !hidden && saved_ssids.contains(&ssid_bytes);
                     results.push(AccessPoint {
                         ssid,
                         bssid,
@@ -360,6 +363,7 @@ impl NetworkBackend for ZbusNmBackend {
                         frequency,
                         security: classify_security(flags, wpa, rsn),
                         connected,
+                        saved,
                         hidden,
                         ap_path: ap_str.to_string(),
                         device_path: dev_str.to_string(),
@@ -496,7 +500,7 @@ impl NetworkBackend for ZbusNmBackend {
 }
 
 impl ZbusNmBackend {
-    async fn find_saved_wifi_connection(&self, target_ssid: &str) -> Result<OwnedObjectPath> {
+    async fn list_saved_wifi_profiles(&self) -> Result<Vec<(OwnedObjectPath, Vec<u8>)>> {
         let paths: Vec<OwnedObjectPath> = self
             .conn
             .call_method(
@@ -510,8 +514,9 @@ impl ZbusNmBackend {
             .body()
             .deserialize()?;
 
+        let mut profiles = Vec::new();
         for path in paths {
-            let settings: HashMap<String, HashMap<String, OwnedValue>> = self
+            let Ok(reply) = self
                 .conn
                 .call_method(
                     Some(NM_DEST),
@@ -520,17 +525,42 @@ impl ZbusNmBackend {
                     "GetSettings",
                     &(),
                 )
-                .await?
+                .await
+            else {
+                continue;
+            };
+            let Ok(settings) = reply
                 .body()
-                .deserialize()?;
-            if let Some(wifi) = settings.get("802-11-wireless") {
-                if let Some(raw_ssid) = wifi.get("ssid") {
-                    if let Ok(bytes) = Vec::<u8>::try_from(raw_ssid.try_clone()?) {
-                        if bytes == target_ssid.as_bytes() {
-                            return Ok(path);
-                        }
+                .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
+            else {
+                continue;
+            };
+            if let Some(raw_ssid) = settings
+                .get("802-11-wireless")
+                .and_then(|wifi| wifi.get("ssid"))
+            {
+                if let Ok(cloned) = raw_ssid.try_clone() {
+                    if let Ok(bytes) = Vec::<u8>::try_from(cloned) {
+                        profiles.push((path, bytes));
                     }
                 }
+            }
+        }
+        Ok(profiles)
+    }
+
+    async fn list_saved_wifi_ssids(&self) -> HashSet<Vec<u8>> {
+        self.list_saved_wifi_profiles()
+            .await
+            .map(|list| list.into_iter().map(|(_, ssid)| ssid).collect())
+            .unwrap_or_default()
+    }
+
+    async fn find_saved_wifi_connection(&self, target_ssid: &str) -> Result<OwnedObjectPath> {
+        let profiles = self.list_saved_wifi_profiles().await?;
+        for (path, bytes) in profiles {
+            if bytes == target_ssid.as_bytes() {
+                return Ok(path);
             }
         }
         Err(anyhow!("no saved profile for {target_ssid}"))
@@ -622,6 +652,7 @@ mod tests {
                     frequency: 2412,
                     security: WifiSecurity::Wpa2,
                     connected: false,
+                    saved: false,
                     hidden: false,
                     ap_path: "/ap/1".into(),
                     device_path: "/dev/wlan0".into(),
@@ -635,6 +666,7 @@ mod tests {
                     frequency: 5180,
                     security: WifiSecurity::Wpa3,
                     connected: false,
+                    saved: false,
                     hidden: false,
                     ap_path: "/ap/2".into(),
                     device_path: "/dev/wlan0".into(),
