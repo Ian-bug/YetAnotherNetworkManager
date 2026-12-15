@@ -7,6 +7,166 @@ use std::path::Path;
 use tokio::sync::Mutex;
 
 pub const PERSISTENT_SYSCTL_PATH: &str = "/etc/sysctl.d/99-yanm.conf";
+pub const WIFI_POWER_SAVE_KEY: &str = "wifi.power_save_off";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysctlMeta {
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub recommended: String,
+}
+
+pub fn param_metadata(key: &str) -> SysctlMeta {
+    let m = |name: &str, description: &str, recommended: &str| SysctlMeta {
+        key: key.to_string(),
+        name: name.to_string(),
+        description: description.to_string(),
+        recommended: recommended.to_string(),
+    };
+    match key {
+        WIFI_POWER_SAVE_KEY => m(
+            "Wi-Fi Power Save Off",
+            "Disables 802.11 radio power-saving sleep via iw to prevent gaming ping spikes and jitter.",
+            "true (Gaming) / false (Battery)",
+        ),
+        "net.core.default_qdisc" => m(
+            "Default Packet Scheduler",
+            "Queueing discipline controlling packet pacing and Bufferbloat under load.",
+            "cake, fq_codel, fq",
+        ),
+        "net.ipv4.tcp_congestion_control" => m(
+            "TCP Congestion Control",
+            "Algorithm governing TCP send rate; BBR uses bottleneck bandwidth & RTT to minimize bloat.",
+            "bbr, cubic",
+        ),
+        "net.core.netdev_max_backlog" => m(
+            "NIC RX Queue Backlog",
+            "Max packets queued on the input side when interface receives faster than kernel processes.",
+            "4096 - 16384",
+        ),
+        "net.core.somaxconn" => m(
+            "Socket Listen Backlog",
+            "Upper limit on pending incoming connections queued for listen() sockets.",
+            "4096 - 8192",
+        ),
+        "net.core.rmem_default" => m(
+            "Default Socket Recv Buf",
+            "Initial receive buffer size in bytes assigned to new network sockets.",
+            "262144 - 1048576",
+        ),
+        "net.core.rmem_max" => m(
+            "Max Socket Recv Buf",
+            "Maximum receive socket buffer size in bytes allowed for autotuning high-speed links.",
+            "16777216 (16 MiB)",
+        ),
+        "net.core.wmem_default" => m(
+            "Default Socket Send Buf",
+            "Initial send buffer size in bytes assigned to new network sockets.",
+            "262144 - 1048576",
+        ),
+        "net.core.wmem_max" => m(
+            "Max Socket Send Buf",
+            "Maximum send socket buffer size in bytes allowed for high-bandwidth transfers.",
+            "16777216 (16 MiB)",
+        ),
+        "net.ipv4.tcp_rmem" => m(
+            "TCP Recv Window (min/def/max)",
+            "TCP receive buffer autotuning bounds (bytes): min, initial default, and max ceiling.",
+            "4096 131072 16777216",
+        ),
+        "net.ipv4.tcp_wmem" => m(
+            "TCP Send Window (min/def/max)",
+            "TCP send buffer autotuning bounds (bytes): min, initial default, and max ceiling.",
+            "4096 65536 16777216",
+        ),
+        "net.ipv4.tcp_fastopen" => m(
+            "TCP Fast Open (TFO)",
+            "Enables sending data during initial SYN handshake; 3 enables both client & server.",
+            "3 (Client + Server)",
+        ),
+        "net.ipv4.tcp_mtu_probing" => m(
+            "TCP Path MTU Probing",
+            "Probes path MTU when ICMP blackholes break normal packet-too-big discovery.",
+            "1 (Enabled on blackhole)",
+        ),
+        "net.ipv4.tcp_slow_start_after_idle" => m(
+            "Slow Start After Idle",
+            "Reset congestion window after idle period; 0 keeps full speed on bursty connections.",
+            "0 (Keep cwnd warm)",
+        ),
+        "net.ipv4.tcp_keepalive_time" => m(
+            "Keepalive Idle Time",
+            "Seconds an idle TCP connection waits before sending the first keepalive probe.",
+            "60 - 600 (sec)",
+        ),
+        "net.ipv4.tcp_keepalive_intvl" => m(
+            "Keepalive Probe Interval",
+            "Seconds between unacknowledged TCP keepalive retries before dropping dead peers.",
+            "10 - 30 (sec)",
+        ),
+        "net.ipv4.tcp_keepalive_probes" => m(
+            "Keepalive Max Probes",
+            "Number of failed keepalive probes before marking a connection broken.",
+            "5 - 9",
+        ),
+        "net.ipv4.tcp_notsent_lowat" => m(
+            "TCP Unsent Low-Water",
+            "Max unsent bytes queued in socket send buffer; lower values cut interactive/bufferbloat lag.",
+            "16384 (Gaming) / 131072",
+        ),
+        other => {
+            let last = other.rsplit('.').next().unwrap_or(other);
+            let friendly: String = last
+                .split(['_', '-'])
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut s = first.to_uppercase().to_string();
+                            s.push_str(chars.as_str());
+                            s
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let name = if friendly.is_empty() {
+                other.to_string()
+            } else {
+                friendly
+            };
+            SysctlMeta {
+                key: other.to_string(),
+                name,
+                description: "Custom Linux kernel network sysctl parameter (net.*).".to_string(),
+                recommended: "Check kernel docs".to_string(),
+            }
+        }
+    }
+}
+
+pub const STANDARD_SYSCTL_KEYS: &[&str] = &[
+    "net.core.default_qdisc",
+    "net.ipv4.tcp_congestion_control",
+    "net.core.netdev_max_backlog",
+    "net.core.somaxconn",
+    "net.core.rmem_default",
+    "net.core.rmem_max",
+    "net.core.wmem_default",
+    "net.core.wmem_max",
+    "net.ipv4.tcp_rmem",
+    "net.ipv4.tcp_wmem",
+    "net.ipv4.tcp_fastopen",
+    "net.ipv4.tcp_mtu_probing",
+    "net.ipv4.tcp_slow_start_after_idle",
+    "net.ipv4.tcp_keepalive_time",
+    "net.ipv4.tcp_keepalive_intvl",
+    "net.ipv4.tcp_keepalive_probes",
+    "net.ipv4.tcp_notsent_lowat",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OptimizerPreset {
@@ -34,6 +194,88 @@ pub struct PresetSpec {
     pub disable_wifi_power_save: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSysctlParam {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomTuningConfig {
+    pub name: String,
+    pub sysctl: Vec<CustomSysctlParam>,
+    #[serde(default)]
+    pub disable_wifi_power_save: bool,
+}
+
+impl CustomTuningConfig {
+    pub fn from_preset(preset: OptimizerPreset) -> Self {
+        let spec = preset.spec();
+        Self {
+            name: preset.display_name().to_string(),
+            sysctl: spec
+                .sysctl
+                .into_iter()
+                .map(|p| CustomSysctlParam {
+                    key: p.key.to_string(),
+                    value: p.value.to_string(),
+                })
+                .collect(),
+            disable_wifi_power_save: spec.disable_wifi_power_save,
+        }
+    }
+
+    pub fn from_live_system() -> Self {
+        let sysctl = STANDARD_SYSCTL_KEYS
+            .iter()
+            .filter_map(|&k| {
+                read_sysctl_key(k).map(|v| CustomSysctlParam {
+                    key: k.to_string(),
+                    value: v,
+                })
+            })
+            .collect();
+        Self {
+            name: "Current Live Values".to_string(),
+            sysctl,
+            disable_wifi_power_save: false,
+        }
+    }
+}
+
+pub fn validate_sysctl_key(key: &str) -> std::result::Result<(), String> {
+    if !key.starts_with("net.") || key.len() <= 4 {
+        return Err(format!(
+            "Refused sysctl key '{key}': only 'net.*' network sysctl keys are allowed"
+        ));
+    }
+    if !key
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!("Refused sysctl key '{key}': invalid characters"));
+    }
+    Ok(())
+}
+
+pub fn validate_custom_tuning(cfg: &CustomTuningConfig) -> Result<()> {
+    if cfg.sysctl.is_empty() {
+        return Err(anyhow!("custom tuning has no sysctl parameters"));
+    }
+    for param in &cfg.sysctl {
+        validate_sysctl_key(&param.key).map_err(|msg| anyhow!("{msg}"))?;
+        if param.value.trim().is_empty() || param.value.contains('\n') || param.value.contains('\r')
+        {
+            return Err(anyhow!(
+                "invalid value '{}' for sysctl '{}'",
+                param.value,
+                param.key
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuningStatus {
     pub congestion_control: String,
@@ -46,7 +288,9 @@ pub struct TuningStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyReport {
-    pub preset: OptimizerPreset,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<OptimizerPreset>,
     pub mode: ApplyMode,
     pub applied_sysctl: Vec<(String, String)>,
     pub wifi_power_save_disabled: bool,
@@ -172,16 +416,16 @@ pub fn read_current_tuning_status() -> TuningStatus {
     }
 }
 
-pub fn render_sysctl_conf(preset: OptimizerPreset, params: &[(String, String)]) -> String {
-    let mut out = format!(
-        "# Generated by yanm — {} ({})\n",
-        preset.display_name(),
-        preset.id()
-    );
+pub fn render_sysctl_conf_named(label: &str, id: &str, params: &[(String, String)]) -> String {
+    let mut out = format!("# Generated by yanm — {label} ({id})\n");
     for (k, v) in params {
         out.push_str(&format!("{k} = {v}\n"));
     }
     out
+}
+
+pub fn render_sysctl_conf(preset: OptimizerPreset, params: &[(String, String)]) -> String {
+    render_sysctl_conf_named(preset.display_name(), preset.id(), params)
 }
 
 pub async fn apply_preset(
@@ -210,19 +454,62 @@ pub async fn apply_preset_with_paths(
     privilege: &PrivilegeManager,
     snapshots: Option<&Mutex<SnapshotStore>>,
 ) -> Result<ApplyReport> {
-    let spec = preset.spec();
+    let cfg = CustomTuningConfig::from_preset(preset);
+    apply_custom_tuning_with_paths(
+        &cfg,
+        Some(preset),
+        mode,
+        wifi_iface,
+        persistent_path,
+        privilege,
+        snapshots,
+    )
+    .await
+}
+
+pub async fn apply_custom_tuning(
+    cfg: &CustomTuningConfig,
+    preset_hint: Option<OptimizerPreset>,
+    mode: ApplyMode,
+    wifi_iface: Option<&str>,
+    privilege: &PrivilegeManager,
+    snapshots: Option<&Mutex<SnapshotStore>>,
+) -> Result<ApplyReport> {
+    apply_custom_tuning_with_paths(
+        cfg,
+        preset_hint,
+        mode,
+        wifi_iface,
+        Path::new(PERSISTENT_SYSCTL_PATH),
+        privilege,
+        snapshots,
+    )
+    .await
+}
+
+pub async fn apply_custom_tuning_with_paths(
+    cfg: &CustomTuningConfig,
+    preset_hint: Option<OptimizerPreset>,
+    mode: ApplyMode,
+    wifi_iface: Option<&str>,
+    persistent_path: &Path,
+    privilege: &PrivilegeManager,
+    snapshots: Option<&Mutex<SnapshotStore>>,
+) -> Result<ApplyReport> {
+    validate_custom_tuning(cfg)?;
+
     let mut sysctl_diffs = Vec::new();
     let mut applied_sysctl = Vec::new();
     let mut warnings = Vec::new();
 
-    let mut targets: Vec<(String, Option<String>, String)> = spec
+    let mut targets: Vec<(String, Option<String>, String)> = cfg
         .sysctl
         .iter()
         .map(|p| {
             (
-                p.key.to_string(),
-                read_sysctl_key(p.key),
-                p.value.to_string(),
+                p.key.clone(),
+                read_sysctl_key(&p.key),
+                p.value.trim().to_string(),
             )
         })
         .collect();
@@ -291,7 +578,7 @@ pub async fn apply_preset_with_paths(
     }
 
     let mut wifi_power_save_disabled = false;
-    if spec.disable_wifi_power_save
+    if cfg.disable_wifi_power_save
         && let Some(iface) = wifi_iface.filter(|s| !s.trim().is_empty())
     {
         match privilege
@@ -310,10 +597,19 @@ pub async fn apply_preset_with_paths(
         }
     }
 
+    let label = if cfg.name.trim().is_empty() {
+        preset_hint
+            .map(|p| p.display_name().to_string())
+            .unwrap_or_else(|| "Custom".into())
+    } else {
+        cfg.name.clone()
+    };
+    let id = preset_hint.map(|p| p.id()).unwrap_or("custom");
+
     let mut file_diffs = Vec::new();
     let mut persistent_written = false;
     if mode == ApplyMode::Persistent {
-        let rendered = render_sysctl_conf(preset, &applied_sysctl);
+        let rendered = render_sysctl_conf_named(&label, id, &applied_sysctl);
         let before_file = fs::read_to_string(persistent_path).ok();
         privilege
             .write_root_file_atomic(persistent_path, &rendered)
@@ -340,7 +636,7 @@ pub async fn apply_preset_with_paths(
             };
             let mut guard = store_mutex.lock().await;
             guard.record(
-                format!("Optimizer: {} ({mode_label})", preset.display_name()),
+                format!("Optimizer: {label} ({mode_label})"),
                 RiskLevel::Low,
                 diff,
             )?;
@@ -348,7 +644,8 @@ pub async fn apply_preset_with_paths(
     }
 
     Ok(ApplyReport {
-        preset,
+        label,
+        preset: preset_hint,
         mode,
         applied_sysctl,
         wifi_power_save_disabled,
@@ -514,5 +811,85 @@ mod tests {
         let applier = SystemSnapshotApplier::new(Arc::clone(&pm));
         let undone = snapshots.lock().await.undo(&applier).await.unwrap();
         assert!(undone.is_some());
+    }
+
+    #[tokio::test]
+    async fn custom_tuning_validation_and_apply_work() {
+        let mut bad = CustomTuningConfig::from_preset(OptimizerPreset::GamingLowLatency);
+        bad.sysctl.push(CustomSysctlParam {
+            key: "kernel.hostname".into(),
+            value: "bad".into(),
+        });
+        assert!(validate_custom_tuning(&bad).is_err());
+
+        let mut custom = CustomTuningConfig::from_preset(OptimizerPreset::GamingLowLatency);
+        custom.name = "My Custom Profile".into();
+        custom.sysctl[0].value = "cake".into();
+        custom.sysctl.push(CustomSysctlParam {
+            key: "net.core.somaxconn".into(),
+            value: "4096".into(),
+        });
+
+        let runner = Arc::new(MockOptRunner {
+            fail_cake: true,
+            ..Default::default()
+        });
+        let pm = Arc::new(PrivilegeManager::with_runner(
+            Duration::from_secs(60),
+            runner,
+        ));
+        pm.cache_password(Zeroizing::new("pw".into()));
+        let snapshots = Mutex::new(SnapshotStore::in_memory(10));
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let fake_conf = std::env::temp_dir().join(format!("yanm-custom-{nanos}.conf"));
+
+        let rep = apply_custom_tuning_with_paths(
+            &custom,
+            None,
+            ApplyMode::Persistent,
+            Some("wlan0"),
+            &fake_conf,
+            &pm,
+            Some(&snapshots),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.label, "My Custom Profile");
+        assert!(rep.preset.is_none());
+        assert!(rep.persistent_written);
+        assert!(
+            rep.applied_sysctl
+                .iter()
+                .any(|(k, v)| k == "net.core.somaxconn" && v == "4096")
+        );
+        let snap_guard = snapshots.lock().await;
+        let snap_desc = &snap_guard.entries()[0].description;
+        assert!(snap_desc.contains("My Custom Profile"));
+    }
+
+    #[test]
+    fn param_metadata_covers_wifi_standard_and_custom_keys() {
+        let wifi = param_metadata(WIFI_POWER_SAVE_KEY);
+        assert_eq!(wifi.name, "Wi-Fi Power Save Off");
+        assert!(!wifi.description.is_empty());
+
+        for key in STANDARD_SYSCTL_KEYS {
+            let meta = param_metadata(key);
+            assert!(!meta.name.is_empty(), "missing name for {key}");
+            assert!(!meta.description.is_empty(), "missing desc for {key}");
+            assert!(
+                !meta.recommended.is_empty(),
+                "missing recommended for {key}"
+            );
+            assert_ne!(meta.name, *key);
+        }
+
+        let custom = param_metadata("net.ipv4.tcp_ecn");
+        assert_eq!(custom.name, "Tcp Ecn");
+        assert!(custom.description.contains("Custom Linux kernel"));
     }
 }

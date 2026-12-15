@@ -3,7 +3,9 @@ use crate::core::diagnostics::{
     detect_default_route_interface, probe_three_hops,
 };
 use crate::core::nm_dbus::{
-    AccessPoint, NetworkBackend, WifiSecurity, render_qr_lines, wifi_qr_payload,
+    AccessPoint, ActiveHotspotInfo, HotspotConfig, MissingHotspotDepsError, NetworkBackend,
+    VIRTUAL_AP_ACTIVE_PATH, VIRTUAL_AP_IFACE, WifiSecurity, install_hotspot_packages,
+    render_qr_lines, stop_virtual_ap_hotspot, wifi_qr_payload,
 };
 use crate::core::optimizer::{TuningStatus, read_current_tuning_status};
 use crate::core::privilege::{
@@ -77,6 +79,38 @@ pub enum WifiCmd {
         #[arg(long)]
         ascii: bool,
     },
+    /// Manage persistent background Wi-Fi hotspot (AP + NAT / STA+AP)
+    Hotspot {
+        #[command(subcommand)]
+        cmd: HotspotCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HotspotCmd {
+    /// Start hotspot (keeps running after yanm exits; shares Wi-Fi by default)
+    Start {
+        #[arg(long)]
+        ssid: String,
+        #[arg(long, default_value = "")]
+        password: String,
+        #[arg(long)]
+        band: Option<String>,
+        #[arg(long)]
+        no_share_wifi: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop active hotspot and clean up virtual AP interface
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show active hotspot details
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub struct CliContext {
@@ -139,10 +173,44 @@ struct ConnectedWifiSummary {
 }
 
 #[derive(Debug, Serialize)]
+struct HotspotStatusSummary {
+    ssid: String,
+    interface: String,
+    uplink_interface: Option<String>,
+    uplink_ssid: Option<String>,
+    ip_address: Option<String>,
+    band: Option<String>,
+    channel: Option<u32>,
+    frequency: Option<u32>,
+    security: WifiSecurity,
+    connected_clients: usize,
+    is_virtual_ap: bool,
+}
+
+impl From<ActiveHotspotInfo> for HotspotStatusSummary {
+    fn from(hs: ActiveHotspotInfo) -> Self {
+        Self {
+            ssid: hs.ssid,
+            interface: hs.interface,
+            uplink_interface: hs.uplink_interface,
+            uplink_ssid: hs.uplink_ssid,
+            ip_address: hs.ip_address,
+            band: hs.band,
+            channel: hs.channel,
+            frequency: hs.frequency,
+            security: hs.security,
+            connected_clients: hs.connected_clients,
+            is_virtual_ap: hs.is_virtual_ap,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct StatusOutput {
     default_interface: Option<String>,
     default_gateway: Option<String>,
     connected_wifi: Option<ConnectedWifiSummary>,
+    active_hotspot: Option<HotspotStatusSummary>,
     portal_url: Option<String>,
     tuning: TuningStatus,
     diagnostics: DiagnosticsSnapshot,
@@ -267,7 +335,13 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                 let lines: Vec<String> = list
                     .into_iter()
                     .map(|p| {
-                        let preset = p.optimizer_preset.map(|o| o.id()).unwrap_or("-");
+                        let preset = p.optimizer_preset.map(|o| o.id()).unwrap_or_else(|| {
+                            if !p.custom_sysctl.is_empty() {
+                                "custom"
+                            } else {
+                                "-"
+                            }
+                        });
                         let ssid = p.ssid.as_deref().unwrap_or("-");
                         format!(
                             "{:<24} type={:<16} ssid={:<20} preset={preset}",
@@ -417,9 +491,178 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                     payload
                 ))
             }
+            WifiCmd::Hotspot { cmd } => match cmd {
+                HotspotCmd::Start {
+                    ssid,
+                    password,
+                    band,
+                    no_share_wifi,
+                    json,
+                } => {
+                    let backend = ctx
+                        .backend
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("NetworkManager D-Bus backend unavailable"))?;
+                    let cfg = HotspotConfig {
+                        ssid,
+                        password,
+                        band,
+                        share_wifi: !no_share_wifi,
+                    };
+                    let info = match backend
+                        .start_hotspot_with_privilege(&cfg, &ctx.privilege)
+                        .await
+                    {
+                        Ok(info) => info,
+                        Err(e) => {
+                            if let Some(dep) = e.downcast_ref::<MissingHotspotDepsError>()
+                                && !json
+                                && std::io::stdin().is_terminal()
+                            {
+                                let mut stderr = std::io::stderr();
+                                let prompt = format!(
+                                    "Missing required package(s): {}. Run '{}' now? [y/N]: ",
+                                    dep.packages.join(", "),
+                                    dep.install_hint
+                                );
+                                stderr.write_all(prompt.as_bytes())?;
+                                stderr.flush()?;
+                                let mut answer = String::new();
+                                std::io::stdin().read_line(&mut answer)?;
+                                let yes = matches!(
+                                    answer.trim().to_ascii_lowercase().as_str(),
+                                    "y" | "yes"
+                                );
+                                if !yes {
+                                    return Err(anyhow!("hotspot package installation cancelled"));
+                                }
+                                if let Err(inst_err) =
+                                    install_hotspot_packages(&dep.packages, &ctx.privilege).await
+                                {
+                                    authenticate_cli_sudo(inst_err, ctx).await?;
+                                    install_hotspot_packages(&dep.packages, &ctx.privilege)
+                                        .await
+                                        .map_err(map_privilege_hint)?;
+                                }
+                                match backend
+                                    .start_hotspot_with_privilege(&cfg, &ctx.privilege)
+                                    .await
+                                {
+                                    Ok(info) => info,
+                                    Err(err2) => {
+                                        authenticate_cli_sudo(err2, ctx).await?;
+                                        backend
+                                            .start_hotspot_with_privilege(&cfg, &ctx.privilege)
+                                            .await
+                                            .map_err(map_privilege_hint)?
+                                    }
+                                }
+                            } else {
+                                authenticate_cli_sudo(e, ctx).await?;
+                                backend
+                                    .start_hotspot_with_privilege(&cfg, &ctx.privilege)
+                                    .await
+                                    .map_err(map_privilege_hint)?
+                            }
+                        }
+                    };
+                    if json {
+                        let summary = HotspotStatusSummary::from(info);
+                        return Ok(serde_json::to_string_pretty(&summary)?);
+                    }
+                    Ok(format!(
+                        "Hotspot active: ssid={} iface={} ip={} uplink={} (persists after yanm exits)",
+                        info.ssid,
+                        info.interface,
+                        info.ip_address.as_deref().unwrap_or("-"),
+                        info.uplink_interface.as_deref().unwrap_or("-"),
+                    ))
+                }
+                HotspotCmd::Stop { json } => {
+                    let backend = ctx
+                        .backend
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("NetworkManager D-Bus backend unavailable"))?;
+                    let hs_opt = backend.get_active_hotspot().await?;
+                    if let Some(hs) = hs_opt {
+                        if hs.active_conn_path == VIRTUAL_AP_ACTIVE_PATH {
+                            if let Err(e) = stop_virtual_ap_hotspot(&ctx.privilege).await {
+                                authenticate_cli_sudo(e, ctx).await?;
+                                stop_virtual_ap_hotspot(&ctx.privilege)
+                                    .await
+                                    .map_err(map_privilege_hint)?;
+                            }
+                        } else {
+                            backend.stop_hotspot(&hs.active_conn_path).await?;
+                        }
+                        if json {
+                            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                                "stopped": true,
+                                "ssid": hs.ssid,
+                                "interface": hs.interface
+                            }))?);
+                        }
+                        return Ok(format!("Stopped hotspot '{}' ({})", hs.ssid, hs.interface));
+                    }
+
+                    if std::path::Path::new("/sys/class/net")
+                        .join(VIRTUAL_AP_IFACE)
+                        .exists()
+                    {
+                        if let Err(e) = stop_virtual_ap_hotspot(&ctx.privilege).await {
+                            authenticate_cli_sudo(e, ctx).await?;
+                            stop_virtual_ap_hotspot(&ctx.privilege)
+                                .await
+                                .map_err(map_privilege_hint)?;
+                        }
+                        if json {
+                            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                                "stopped": true,
+                                "interface": VIRTUAL_AP_IFACE
+                            }))?);
+                        }
+                        return Ok(format!("Stopped stale hotspot ({VIRTUAL_AP_IFACE})"));
+                    }
+
+                    if json {
+                        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+                            "stopped": false,
+                            "reason": "no active hotspot"
+                        }))?);
+                    }
+                    Ok("No active hotspot".into())
+                }
+                HotspotCmd::Status { json } => {
+                    let backend = ctx
+                        .backend
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("NetworkManager D-Bus backend unavailable"))?;
+                    let hs = backend.get_active_hotspot().await?;
+                    if json {
+                        let summary = hs.map(HotspotStatusSummary::from);
+                        return Ok(serde_json::to_string_pretty(&summary)?);
+                    }
+                    let Some(info) = hs else {
+                        return Ok("No active hotspot".into());
+                    };
+                    Ok(format!(
+                        "ssid={} sec={} iface={} ip={} ch={} clients={} uplink={} virtual_ap={}",
+                        info.ssid,
+                        info.security.label(),
+                        info.interface,
+                        info.ip_address.as_deref().unwrap_or("-"),
+                        info.channel
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        info.connected_clients,
+                        info.uplink_interface.as_deref().unwrap_or("-"),
+                        info.is_virtual_ap
+                    ))
+                }
+            },
         },
         CliCommand::Status { json } => {
-            let (connected_wifi, portal_url) = if let Some(b) = &ctx.backend {
+            let (connected_wifi, active_hotspot, portal_url) = if let Some(b) = &ctx.backend {
                 let aps = b.scan_wifi().await.unwrap_or_default();
                 let conn = aps
                     .into_iter()
@@ -430,10 +673,16 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                         dbm: a.dbm,
                         security: a.security,
                     });
+                let hs = b
+                    .get_active_hotspot()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(HotspotStatusSummary::from);
                 let portal = b.check_portal().await.ok().flatten();
-                (conn, portal)
+                (conn, hs, portal)
             } else {
-                (None, None)
+                (None, None, None)
             };
 
             let diagnostics = probe_three_hops(&*ctx.prober).await;
@@ -442,6 +691,7 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                 default_interface: detect_default_route_interface(),
                 default_gateway: detect_default_gateway(),
                 connected_wifi,
+                active_hotspot,
                 portal_url,
                 tuning: read_current_tuning_status(),
                 diagnostics,
@@ -462,6 +712,16 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                 .as_ref()
                 .map(|w| format!("{} ({} dBm)", w.ssid, w.dbm))
                 .unwrap_or_else(|| "none".into());
+            let hs_str = status
+                .active_hotspot
+                .as_ref()
+                .map(|h| {
+                    format!(
+                        "{} ({}, {} clients)",
+                        h.ssid, h.interface, h.connected_clients
+                    )
+                })
+                .unwrap_or_else(|| "off".into());
             let gw_ms = status
                 .diagnostics
                 .gateway
@@ -482,10 +742,11 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                 .unwrap_or_else(|| "--".into());
 
             Ok(format!(
-                "iface={} gw={} wifi={}\ncc={} qdisc={} tfo={}\nhops: GW={gw_ms} WAN={wan_ms} DNS={dns_ms}\nsnapshots: {}/{}",
+                "iface={} gw={} wifi={} hotspot={}\ncc={} qdisc={} tfo={}\nhops: GW={gw_ms} WAN={wan_ms} DNS={dns_ms}\nsnapshots: {}/{}",
                 status.default_interface.as_deref().unwrap_or("-"),
                 status.default_gateway.as_deref().unwrap_or("-"),
                 wifi_str,
+                hs_str,
                 status.tuning.congestion_control,
                 status.tuning.default_qdisc,
                 status.tuning.tcp_fastopen,
@@ -526,6 +787,7 @@ pub(crate) mod test_helpers {
     pub struct MockBackend {
         pub aps: Vec<AccessPoint>,
         pub connected_calls: StdMutex<Vec<String>>,
+        pub hotspot: StdMutex<Option<ActiveHotspotInfo>>,
     }
 
     impl NetworkBackend for MockBackend {
@@ -557,6 +819,52 @@ pub(crate) mod test_helpers {
         ) -> NmFuture<'a, Result<Option<zeroize::Zeroizing<String>>>> {
             let psk = (ssid == "Office5G").then(|| zeroize::Zeroizing::new("pass1234".into()));
             Box::pin(async move { Ok(psk) })
+        }
+
+        fn start_hotspot_with_privilege<'a>(
+            &'a self,
+            cfg: &'a HotspotConfig,
+            _privilege: &'a PrivilegeManager,
+        ) -> NmFuture<'a, Result<ActiveHotspotInfo>> {
+            if let Err(e) = cfg.validate() {
+                return Box::pin(async move { Err(e) });
+            }
+            let info = ActiveHotspotInfo {
+                active_conn_path: "/org/freedesktop/NetworkManager/ActiveConnection/42".into(),
+                connection_name: "yanm-hotspot".into(),
+                ssid: cfg.ssid.clone(),
+                password: (!cfg.password.is_empty()).then(|| cfg.password.clone()),
+                interface: if cfg.share_wifi {
+                    "wlan_ap_mock".into()
+                } else {
+                    "wlan0".into()
+                },
+                uplink_interface: Some("wlan0".into()),
+                uplink_ssid: Some("Office5G".into()),
+                ip_address: Some("10.42.0.1/24".into()),
+                band: cfg.band.clone().or_else(|| Some("bg".into())),
+                channel: Some(6),
+                frequency: Some(2437),
+                security: if cfg.password.is_empty() {
+                    WifiSecurity::Open
+                } else {
+                    WifiSecurity::Wpa2
+                },
+                connected_clients: 1,
+                is_virtual_ap: cfg.share_wifi,
+            };
+            *self.hotspot.lock().unwrap() = Some(info.clone());
+            Box::pin(async move { Ok(info) })
+        }
+
+        fn stop_hotspot<'a>(&'a self, _active_conn_path: &'a str) -> NmFuture<'a, Result<()>> {
+            *self.hotspot.lock().unwrap() = None;
+            Box::pin(async { Ok(()) })
+        }
+
+        fn get_active_hotspot(&self) -> NmFuture<'_, Result<Option<ActiveHotspotInfo>>> {
+            let hs = self.hotspot.lock().unwrap().clone();
+            Box::pin(async move { Ok(hs) })
         }
     }
 
@@ -646,6 +954,7 @@ mod tests {
                 active_conn_path: Some("/active/1".into()),
             }],
             connected_calls: StdMutex::new(Vec::new()),
+            hotspot: StdMutex::new(None),
         });
         let priv_mgr = Arc::new(PrivilegeManager::with_runner(
             Duration::from_secs(60),
@@ -686,6 +995,8 @@ mod tests {
                     dns: vec![],
                     optimizer_preset: Some(OptimizerPreset::GamingLowLatency),
                     optimizer_mode: Some(ApplyMode::Runtime),
+                    custom_sysctl: Vec::new(),
+                    disable_wifi_power_save: None,
                 },
                 true,
             )
@@ -851,5 +1162,68 @@ mod tests {
         assert_eq!(prompt_attempts.load(Ordering::SeqCst), 2);
         assert_eq!(runner.pkexec_calls.load(Ordering::SeqCst), 0);
         assert!(runner.sudo_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn cli_hotspot_start_status_and_stop_work() {
+        let dir = temp_dir("hotspot_cli");
+        let (ctx, _) = mock_ctx(&dir);
+
+        let start_out = execute(
+            CliCommand::Wifi {
+                cmd: WifiCmd::Hotspot {
+                    cmd: HotspotCmd::Start {
+                        ssid: "ShareAP".into(),
+                        password: "password123".into(),
+                        band: None,
+                        no_share_wifi: false,
+                        json: true,
+                    },
+                },
+            },
+            false,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let start_val: serde_json::Value = serde_json::from_str(&start_out).unwrap();
+        assert_eq!(start_val["ssid"], "ShareAP");
+        assert_eq!(start_val["is_virtual_ap"], true);
+        assert_eq!(start_val["uplink_ssid"], "Office5G");
+
+        let status_out = execute(
+            CliCommand::Wifi {
+                cmd: WifiCmd::Hotspot {
+                    cmd: HotspotCmd::Status { json: true },
+                },
+            },
+            false,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let st_val: serde_json::Value = serde_json::from_str(&status_out).unwrap();
+        assert_eq!(st_val["ssid"], "ShareAP");
+        assert_eq!(st_val["connected_clients"], 1);
+
+        let global_status = execute(CliCommand::Status { json: true }, false, &ctx)
+            .await
+            .unwrap();
+        let gs_val: serde_json::Value = serde_json::from_str(&global_status).unwrap();
+        assert_eq!(gs_val["active_hotspot"]["ssid"], "ShareAP");
+
+        let stop_out = execute(
+            CliCommand::Wifi {
+                cmd: WifiCmd::Hotspot {
+                    cmd: HotspotCmd::Stop { json: true },
+                },
+            },
+            false,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let stop_val: serde_json::Value = serde_json::from_str(&stop_out).unwrap();
+        assert_eq!(stop_val["stopped"], true);
     }
 }

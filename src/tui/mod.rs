@@ -154,49 +154,26 @@ mod tests {
     fn all_embedded_locales_resolve_keys() {
         let _guard = LOCALE_TEST_LOCK.lock().unwrap();
         let prev = rust_i18n::locale().to_string();
+
+        let en_val: toml::Value =
+            toml::from_str(include_str!("../../locales/en.toml")).expect("valid en.toml");
+        let mut keys = HashMap::new();
+        flatten_toml("", &en_val, &mut keys);
+        assert!(!keys.is_empty());
+
         for loc in SUPPORTED_LOCALES {
             rust_i18n::set_locale(loc);
-            assert_ne!(tr("app.title"), "app.title", "missing app.title for {loc}");
-            assert_ne!(
-                tr("conn.connected"),
-                "conn.connected",
-                "missing conn.connected for {loc}"
-            );
-            assert_ne!(
-                tr("sudo.title"),
-                "sudo.title",
-                "missing sudo.title for {loc}"
-            );
-            assert_ne!(
-                tr("revert.title"),
-                "revert.title",
-                "missing revert.title for {loc}"
-            );
-            assert_ne!(
-                tr("opt.live_title"),
-                "opt.live_title",
-                "missing opt.live_title for {loc}"
-            );
-            assert_ne!(
-                tr("diag.hops_title"),
-                "diag.hops_title",
-                "missing diag.hops_title for {loc}"
-            );
-            assert_ne!(
-                tr("hotspot.title"),
-                "hotspot.title",
-                "missing hotspot.title for {loc}"
-            );
-            assert_ne!(
-                tr("enterprise.title"),
-                "enterprise.title",
-                "missing enterprise.title for {loc}"
-            );
-            assert_ne!(
-                tr("hidden.title"),
-                "hidden.title",
-                "missing hidden.title for {loc}"
-            );
+            for key in keys.keys() {
+                let resolved = tr(key);
+                assert_ne!(
+                    resolved, *key,
+                    "missing or unresolved translation key '{key}' for locale '{loc}'"
+                );
+                assert!(
+                    !resolved.trim().is_empty(),
+                    "empty translation for '{key}' in locale '{loc}'"
+                );
+            }
         }
         rust_i18n::set_locale(&prev);
     }

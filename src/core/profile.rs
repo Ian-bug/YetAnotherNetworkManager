@@ -1,5 +1,8 @@
 use crate::core::nm_dbus::{NetworkBackend, SavedNmProfile};
-use crate::core::optimizer::{ApplyMode, ApplyReport, OptimizerPreset, apply_preset};
+use crate::core::optimizer::{
+    ApplyMode, ApplyReport, CustomSysctlParam, CustomTuningConfig, OptimizerPreset,
+    apply_custom_tuning, apply_preset,
+};
 use crate::core::privilege::PrivilegeManager;
 use crate::core::snapshot::SnapshotStore;
 use anyhow::{Context, Result, anyhow};
@@ -23,6 +26,10 @@ pub struct YanmProfile {
     pub dns: Vec<String>,
     pub optimizer_preset: Option<OptimizerPreset>,
     pub optimizer_mode: Option<ApplyMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_sysctl: Vec<CustomSysctlParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_wifi_power_save: Option<bool>,
 }
 
 impl YanmProfile {
@@ -44,6 +51,27 @@ impl YanmProfile {
             dns: nm.ipv4_dns,
             optimizer_preset: None,
             optimizer_mode: None,
+            custom_sysctl: Vec::new(),
+            disable_wifi_power_save: None,
+        }
+    }
+
+    pub fn from_custom_tuning(name: String, tuning: &CustomTuningConfig, mode: ApplyMode) -> Self {
+        Self {
+            name,
+            source: "user".into(),
+            nm_uuid: None,
+            connection_type: "optimizer".into(),
+            ssid: None,
+            interface: None,
+            ipv4_method: None,
+            static_ip: None,
+            gateway: None,
+            dns: Vec::new(),
+            optimizer_preset: None,
+            optimizer_mode: Some(mode),
+            custom_sysctl: tuning.sysctl.clone(),
+            disable_wifi_power_save: Some(tuning.disable_wifi_power_save),
         }
     }
 }
@@ -198,18 +226,36 @@ impl ProfileStore {
     ) -> Result<ProfileApplyResult> {
         let profile = self.load(name)?;
 
-        let optimizer_report = if let Some(preset) = profile.optimizer_preset {
+        let detected_wifi = if profile.interface.is_none()
+            && let Some(nm) = backend
+        {
+            nm.detect_wifi_interface().await.ok().flatten()
+        } else {
+            None
+        };
+        let wifi_iface = profile.interface.as_deref().or(detected_wifi.as_deref());
+
+        let optimizer_report = if !profile.custom_sysctl.is_empty() {
             let mode = profile.optimizer_mode.unwrap_or(ApplyMode::Runtime);
+            let cfg = CustomTuningConfig {
+                name: profile.name.clone(),
+                sysctl: profile.custom_sysctl.clone(),
+                disable_wifi_power_save: profile.disable_wifi_power_save.unwrap_or(false),
+            };
             Some(
-                apply_preset(
-                    preset,
+                apply_custom_tuning(
+                    &cfg,
+                    profile.optimizer_preset,
                     mode,
-                    profile.interface.as_deref(),
+                    wifi_iface,
                     privilege,
                     snapshots,
                 )
                 .await?,
             )
+        } else if let Some(preset) = profile.optimizer_preset {
+            let mode = profile.optimizer_mode.unwrap_or(ApplyMode::Runtime);
+            Some(apply_preset(preset, mode, wifi_iface, privilege, snapshots).await?)
         } else {
             None
         };
@@ -354,6 +400,8 @@ mod tests {
             dns: vec!["1.1.1.1".into()],
             optimizer_preset: Some(OptimizerPreset::GamingLowLatency),
             optimizer_mode: Some(ApplyMode::Runtime),
+            custom_sysctl: Vec::new(),
+            disable_wifi_power_save: None,
         };
         assert!(store.save(&custom, true).unwrap());
 
@@ -421,5 +469,32 @@ mod tests {
         assert!(apply_res.nm_activated);
         assert!(apply_res.optimizer_report.is_some());
         assert_eq!(*backend.connected.lock().unwrap(), vec!["Home-5G"]);
+
+        // Save and apply a custom-tuned optimizer profile
+        let custom_tuning = CustomTuningConfig {
+            name: "Low Latency Custom".into(),
+            sysctl: vec![CustomSysctlParam {
+                key: "net.ipv4.tcp_fastopen".into(),
+                value: "3".into(),
+            }],
+            disable_wifi_power_save: true,
+        };
+        let custom_prof =
+            YanmProfile::from_custom_tuning("MyCustom".into(), &custom_tuning, ApplyMode::Runtime);
+        assert!(store.save(&custom_prof, true).unwrap());
+        let loaded_custom = store.load("MyCustom").unwrap();
+        assert_eq!(loaded_custom.custom_sysctl.len(), 1);
+        assert_eq!(loaded_custom.disable_wifi_power_save, Some(true));
+
+        let custom_res = store
+            .apply_profile("MyCustom", Some(&backend), &pm, None)
+            .await
+            .unwrap();
+        let rep = custom_res.optimizer_report.unwrap();
+        assert_eq!(rep.label, "MyCustom");
+        assert_eq!(
+            rep.applied_sysctl,
+            vec![("net.ipv4.tcp_fastopen".into(), "3".into())]
+        );
     }
 }

@@ -3,11 +3,14 @@ use crate::core::diagnostics::{
     probe_three_hops, run_bufferbloat_test,
 };
 use crate::core::nm_dbus::{
-    AccessPoint, EapMethod, EnterpriseCredentials, HotspotConfig, NetworkBackend, WifiSecurity,
-    portal_qr_lines, render_qr_lines, wifi_qr_payload,
+    AccessPoint, ActiveHotspotInfo, EapMethod, EnterpriseCredentials, HotspotConfig,
+    MissingHotspotDepsError, NetworkBackend, VIRTUAL_AP_ACTIVE_PATH, VIRTUAL_AP_IFACE,
+    WifiSecurity, install_hotspot_packages, portal_qr_lines, render_qr_lines,
+    stop_virtual_ap_hotspot, wifi_qr_payload,
 };
 use crate::core::optimizer::{
-    ApplyMode, ApplyReport, OptimizerPreset, TuningStatus, apply_preset, read_current_tuning_status,
+    ApplyMode, ApplyReport, CustomSysctlParam, CustomTuningConfig, OptimizerPreset, TuningStatus,
+    apply_custom_tuning, read_current_tuning_status, validate_custom_tuning, validate_sysctl_key,
 };
 use crate::core::privilege::{DEFAULT_TTL, PrivilegeError, PrivilegeManager};
 use crate::core::profile::{ImportReport, ProfileStore, YanmProfile};
@@ -30,7 +33,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
@@ -64,7 +67,32 @@ pub enum Modal {
     Hotspot {
         ssid: String,
         password: Zeroizing<String>,
+        share_wifi: bool,
         focus_field: usize,
+    },
+    HotspotInfo,
+    InstallDeps {
+        packages: Vec<String>,
+        command: String,
+        pending_hotspot: HotspotConfig,
+    },
+    EditSysctlParam {
+        index: usize,
+        key: String,
+        value: String,
+        error: Option<String>,
+    },
+    AddSysctlParam {
+        key: String,
+        value: String,
+        focus_field: usize,
+        error: Option<String>,
+    },
+    SaveProfile {
+        name: String,
+        mode: ApplyMode,
+        focus_field: usize,
+        error: Option<String>,
     },
     HiddenWifi {
         device_path: String,
@@ -82,19 +110,36 @@ pub enum Modal {
     Help,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum PendingPrivOp {
     Undo,
     Redo,
-    OptimizerApply {
-        preset: OptimizerPreset,
+    OptimizerApplyCustom {
+        config: CustomTuningConfig,
+        preset_hint: Option<OptimizerPreset>,
         mode: ApplyMode,
+    },
+    StartHotspot(HotspotConfig),
+    StopHotspot,
+    InstallDepsAndStartHotspot {
+        packages: Vec<String>,
+        cfg: HotspotConfig,
     },
 }
 
 enum BgEvent {
     ScanFinished(Result<Vec<AccessPoint>>),
     PortalChecked(Option<String>),
+    HotspotRefreshed(Option<ActiveHotspotInfo>),
+    DepsMissing {
+        packages: Vec<String>,
+        command: String,
+        cfg: HotspotConfig,
+    },
+    DepsInstalled {
+        result: Result<()>,
+        cfg: HotspotConfig,
+    },
     OpResult(Result<String>),
     HighRiskRecorded {
         entry: SnapshotEntry,
@@ -119,13 +164,21 @@ enum BgEvent {
         entries: Vec<SnapshotEntry>,
         cursor: usize,
     },
-    HotspotStarted(Result<(String, String)>),
+    HotspotStarted(Result<ActiveHotspotInfo>),
+    HotspotStopped(Result<()>),
     QrReady {
         title: String,
         lines: Vec<String>,
         subtitle: String,
     },
     ProfilesLoaded(Vec<YanmProfile>, Option<ImportReport>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptimizerSource {
+    Preset(OptimizerPreset),
+    LiveSystem,
+    SavedProfile(usize),
 }
 
 struct TuiSnapshotApplier {
@@ -198,6 +251,10 @@ pub struct App {
     pub history_selected: usize,
     pub safe_revert: Option<SafeRevertGuard>,
     pub optimizer_selected: usize,
+    pub optimizer_focus_params: bool,
+    pub optimizer_param_selected: usize,
+    pub optimizer_draft: CustomTuningConfig,
+    pub optimizer_dirty: bool,
     pub tuning_status: TuningStatus,
     pub last_apply_report: Option<ApplyReport>,
     pub profiles: Vec<YanmProfile>,
@@ -207,6 +264,8 @@ pub struct App {
     pub bufferbloat_running: bool,
     pub bufferbloat_result: Option<BufferbloatResult>,
     pub networks: Vec<AccessPoint>,
+    pub active_hotspot: Option<ActiveHotspotInfo>,
+    pub show_hotspot_password: bool,
     pub selected_index: usize,
     pub active_tab: usize,
     pub filter_query: String,
@@ -303,6 +362,10 @@ impl App {
             history_selected,
             safe_revert: None,
             optimizer_selected: 0,
+            optimizer_focus_params: false,
+            optimizer_param_selected: 0,
+            optimizer_draft: CustomTuningConfig::from_preset(OptimizerPreset::GamingLowLatency),
+            optimizer_dirty: false,
             tuning_status: read_current_tuning_status(),
             last_apply_report: None,
             profiles,
@@ -312,6 +375,8 @@ impl App {
             bufferbloat_running: false,
             bufferbloat_result: None,
             networks: Vec::new(),
+            active_hotspot: None,
+            show_hotspot_password: false,
             selected_index: 0,
             active_tab: 0,
             filter_query: String::new(),
@@ -337,6 +402,72 @@ impl App {
 
     pub fn current_theme(&self) -> &Theme {
         &self.themes[self.theme_idx % self.themes.len()]
+    }
+
+    pub fn optimizer_sources(&self) -> Vec<OptimizerSource> {
+        let mut sources: Vec<OptimizerSource> = OptimizerPreset::all()
+            .iter()
+            .copied()
+            .map(OptimizerSource::Preset)
+            .collect();
+        sources.push(OptimizerSource::LiveSystem);
+        for (idx, p) in self.profiles.iter().enumerate() {
+            if !p.custom_sysctl.is_empty() || p.optimizer_preset.is_some() {
+                sources.push(OptimizerSource::SavedProfile(idx));
+            }
+        }
+        sources
+    }
+
+    pub fn selected_optimizer_preset_hint(&self) -> Option<OptimizerPreset> {
+        if self.optimizer_dirty {
+            return None;
+        }
+        match self.optimizer_sources().get(self.optimizer_selected) {
+            Some(OptimizerSource::Preset(p)) => Some(*p),
+            Some(OptimizerSource::SavedProfile(idx)) => self
+                .profiles
+                .get(*idx)
+                .filter(|p| p.custom_sysctl.is_empty())
+                .and_then(|p| p.optimizer_preset),
+            _ => None,
+        }
+    }
+
+    pub fn load_selected_optimizer_source(&mut self) {
+        let sources = self.optimizer_sources();
+        if sources.is_empty() {
+            return;
+        }
+        if self.optimizer_selected >= sources.len() {
+            self.optimizer_selected = sources.len() - 1;
+        }
+        let draft = match sources[self.optimizer_selected] {
+            OptimizerSource::Preset(p) => CustomTuningConfig::from_preset(p),
+            OptimizerSource::LiveSystem => CustomTuningConfig::from_live_system(),
+            OptimizerSource::SavedProfile(idx) => {
+                if let Some(p) = self.profiles.get(idx) {
+                    if !p.custom_sysctl.is_empty() {
+                        CustomTuningConfig {
+                            name: p.name.clone(),
+                            sysctl: p.custom_sysctl.clone(),
+                            disable_wifi_power_save: p.disable_wifi_power_save.unwrap_or(false),
+                        }
+                    } else if let Some(preset) = p.optimizer_preset {
+                        let mut cfg = CustomTuningConfig::from_preset(preset);
+                        cfg.name = p.name.clone();
+                        cfg
+                    } else {
+                        CustomTuningConfig::from_live_system()
+                    }
+                } else {
+                    CustomTuningConfig::from_live_system()
+                }
+            }
+        };
+        self.optimizer_draft = draft;
+        self.optimizer_dirty = false;
+        self.optimizer_param_selected = 0;
     }
 
     pub fn filtered_networks(&self) -> Vec<&AccessPoint> {
@@ -379,6 +510,9 @@ impl App {
             let _ = tx.send(BgEvent::ScanFinished(scan_res));
             if let Ok(portal) = backend.check_portal().await {
                 let _ = tx.send(BgEvent::PortalChecked(portal));
+            }
+            if let Ok(hs) = backend.get_active_hotspot().await {
+                let _ = tx.send(BgEvent::HotspotRefreshed(hs));
             }
         });
     }
@@ -518,7 +652,152 @@ impl App {
             Modal::Hotspot {
                 ssid,
                 password,
+                share_wifi,
                 focus_field,
+            } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = Modal::None;
+                        self.input_mode = InputMode::Normal;
+                    }
+                    KeyCode::Tab | KeyCode::Down => {
+                        *focus_field = (*focus_field + 1) % 3;
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        *focus_field = (*focus_field + 2) % 3;
+                    }
+                    KeyCode::Char(' ') if *focus_field == 2 => {
+                        *share_wifi = !*share_wifi;
+                    }
+                    KeyCode::Backspace => {
+                        if *focus_field == 0 {
+                            ssid.pop();
+                        } else if *focus_field == 1 {
+                            password.pop();
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let cfg = HotspotConfig {
+                            ssid: ssid.clone(),
+                            password: password.as_str().to_string(),
+                            band: None,
+                            share_wifi: *share_wifi,
+                        };
+                        self.modal = Modal::None;
+                        self.input_mode = InputMode::Normal;
+                        self.spawn_start_hotspot(cfg);
+                    }
+                    KeyCode::Char(c) => {
+                        if *focus_field == 0 {
+                            ssid.push(c);
+                        } else if *focus_field == 1 {
+                            password.push(c);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Modal::HotspotInfo => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('c') => {
+                        self.modal = Modal::None;
+                    }
+                    KeyCode::Char('v') => {
+                        self.show_hotspot_password = !self.show_hotspot_password;
+                    }
+                    KeyCode::Char('q') => {
+                        if let Some(hs) = self.active_hotspot.clone()
+                            && let Ok(lines) = render_qr_lines(&hs.qr_payload(), self.icons.ascii)
+                        {
+                            self.modal = Modal::Qr {
+                                title: tr("hotspot.qr_title").replace("%{ssid}", &hs.ssid),
+                                lines,
+                                subtitle: hs.ssid,
+                            };
+                        }
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Enter => {
+                        self.modal = Modal::None;
+                        self.spawn_stop_hotspot();
+                    }
+                    KeyCode::Char('n') => {
+                        self.input_mode = InputMode::Password;
+                        self.modal = Modal::Hotspot {
+                            ssid: "yanm-hotspot".into(),
+                            password: Zeroizing::new(String::new()),
+                            share_wifi: true,
+                            focus_field: 0,
+                        };
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Modal::InstallDeps {
+                packages,
+                pending_hotspot,
+                ..
+            } => {
+                match key.code {
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        let pkgs = packages.clone();
+                        let cfg = pending_hotspot.clone();
+                        self.modal = Modal::None;
+                        self.input_mode = InputMode::Normal;
+                        self.spawn_install_hotspot_deps(pkgs, cfg);
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        self.modal = Modal::None;
+                        self.input_mode = InputMode::Normal;
+                        self.status_message = Some(tr("deps.cancelled"));
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Modal::EditSysctlParam {
+                index,
+                value,
+                error,
+                ..
+            } => {
+                let idx = *index;
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = Modal::None;
+                        self.input_mode = InputMode::Normal;
+                    }
+                    KeyCode::Backspace => {
+                        value.pop();
+                        *error = None;
+                    }
+                    KeyCode::Enter => {
+                        let trimmed = value.trim().to_string();
+                        if trimmed.is_empty() {
+                            *error = Some(tr("common.value_empty"));
+                        } else {
+                            if let Some(param) = self.optimizer_draft.sysctl.get_mut(idx) {
+                                param.value = trimmed;
+                                self.optimizer_dirty = true;
+                            }
+                            self.modal = Modal::None;
+                            self.input_mode = InputMode::Normal;
+                        }
+                    }
+                    KeyCode::Char(c) => {
+                        value.push(c);
+                        *error = None;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Modal::AddSysctlParam {
+                key: param_key,
+                value,
+                focus_field,
+                error,
             } => {
                 match key.code {
                     KeyCode::Esc => {
@@ -530,27 +809,110 @@ impl App {
                     }
                     KeyCode::Backspace => {
                         if *focus_field == 0 {
-                            ssid.pop();
+                            param_key.pop();
                         } else {
-                            password.pop();
+                            value.pop();
                         }
+                        *error = None;
                     }
                     KeyCode::Enter => {
-                        let cfg = HotspotConfig {
-                            ssid: ssid.clone(),
-                            password: password.as_str().to_string(),
-                            band: None,
-                        };
-                        self.modal = Modal::None;
-                        self.input_mode = InputMode::Normal;
-                        self.spawn_start_hotspot(cfg);
+                        let k = param_key.trim().to_string();
+                        let v = value.trim().to_string();
+                        if let Err(msg) = validate_sysctl_key(&k) {
+                            *error = Some(msg);
+                        } else if v.is_empty() || v.contains('\n') || v.contains('\r') {
+                            *error = Some(tr("common.value_empty"));
+                        } else {
+                            if let Some((pos, existing)) = self
+                                .optimizer_draft
+                                .sysctl
+                                .iter_mut()
+                                .enumerate()
+                                .find(|(_, p)| p.key == k)
+                            {
+                                existing.value = v;
+                                self.optimizer_param_selected = pos + 1;
+                            } else {
+                                self.optimizer_draft
+                                    .sysctl
+                                    .push(CustomSysctlParam { key: k, value: v });
+                                self.optimizer_param_selected = self.optimizer_draft.sysctl.len();
+                            }
+                            self.optimizer_dirty = true;
+                            self.optimizer_focus_params = true;
+                            self.modal = Modal::None;
+                            self.input_mode = InputMode::Normal;
+                        }
                     }
                     KeyCode::Char(c) => {
                         if *focus_field == 0 {
-                            ssid.push(c);
+                            param_key.push(c);
                         } else {
-                            password.push(c);
+                            value.push(c);
                         }
+                        *error = None;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Modal::SaveProfile {
+                name,
+                mode,
+                focus_field,
+                error,
+            } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = Modal::None;
+                        self.input_mode = InputMode::Normal;
+                    }
+                    KeyCode::Tab | KeyCode::Down | KeyCode::Up | KeyCode::BackTab => {
+                        *focus_field = (*focus_field + 1) % 2;
+                    }
+                    KeyCode::Char(' ') if *focus_field == 1 => {
+                        *mode = match *mode {
+                            ApplyMode::Runtime => ApplyMode::Persistent,
+                            ApplyMode::Persistent => ApplyMode::Runtime,
+                        };
+                    }
+                    KeyCode::Backspace if *focus_field == 0 => {
+                        name.pop();
+                        *error = None;
+                    }
+                    KeyCode::Enter => {
+                        let clean_name = name.trim().to_string();
+                        let chosen_mode = *mode;
+                        if clean_name.is_empty() {
+                            *error = Some(tr("common.name_empty"));
+                        } else if let Err(e) = validate_custom_tuning(&self.optimizer_draft) {
+                            *error = Some(e.to_string());
+                        } else {
+                            let prof = YanmProfile::from_custom_tuning(
+                                clean_name.clone(),
+                                &self.optimizer_draft,
+                                chosen_mode,
+                            );
+                            match self.profile_store.save(&prof, true) {
+                                Ok(_) => {
+                                    self.profiles = self.profile_store.list().unwrap_or_default();
+                                    self.optimizer_draft.name = clean_name.clone();
+                                    self.optimizer_dirty = false;
+                                    self.status_message = Some(
+                                        tr("opt.profile_saved").replace("%{name}", &clean_name),
+                                    );
+                                    self.modal = Modal::None;
+                                    self.input_mode = InputMode::Normal;
+                                }
+                                Err(e) => {
+                                    *error = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) if *focus_field == 0 => {
+                        name.push(c);
+                        *error = None;
                     }
                     _ => {}
                 }
@@ -661,17 +1023,39 @@ impl App {
             return;
         }
 
+        if self.active_tab == 1 && self.optimizer_focus_params && key.code == KeyCode::Esc {
+            self.optimizer_focus_params = false;
+            return;
+        }
+
         match self.key_mapper.map_normal(key) {
             Action::Quit => self.should_quit = true,
             Action::MoveUp => match self.active_tab {
-                1 => self.optimizer_selected = self.optimizer_selected.saturating_sub(1),
+                1 => {
+                    if self.optimizer_focus_params {
+                        self.optimizer_param_selected =
+                            self.optimizer_param_selected.saturating_sub(1);
+                    } else if self.optimizer_selected > 0 {
+                        self.optimizer_selected -= 1;
+                        self.load_selected_optimizer_source();
+                    }
+                }
                 3 => self.history_selected = self.history_selected.saturating_sub(1),
                 _ => self.selected_index = self.selected_index.saturating_sub(1),
             },
             Action::MoveDown => match self.active_tab {
                 1 => {
-                    let len = OptimizerPreset::all().len();
-                    self.optimizer_selected = (self.optimizer_selected + 1).min(len - 1);
+                    if self.optimizer_focus_params {
+                        let max_idx = self.optimizer_draft.sysctl.len();
+                        self.optimizer_param_selected =
+                            (self.optimizer_param_selected + 1).min(max_idx);
+                    } else {
+                        let len = self.optimizer_sources().len();
+                        if len > 0 && self.optimizer_selected + 1 < len {
+                            self.optimizer_selected += 1;
+                            self.load_selected_optimizer_source();
+                        }
+                    }
                 }
                 3 => {
                     let len = self.cached_snapshots.len();
@@ -687,12 +1071,29 @@ impl App {
                 }
             },
             Action::MoveTop => match self.active_tab {
-                1 => self.optimizer_selected = 0,
+                1 => {
+                    if self.optimizer_focus_params {
+                        self.optimizer_param_selected = 0;
+                    } else if self.optimizer_selected != 0 {
+                        self.optimizer_selected = 0;
+                        self.load_selected_optimizer_source();
+                    }
+                }
                 3 => self.history_selected = 0,
                 _ => self.selected_index = 0,
             },
             Action::MoveBottom => match self.active_tab {
-                1 => self.optimizer_selected = OptimizerPreset::all().len().saturating_sub(1),
+                1 => {
+                    if self.optimizer_focus_params {
+                        self.optimizer_param_selected = self.optimizer_draft.sysctl.len();
+                    } else {
+                        let last = self.optimizer_sources().len().saturating_sub(1);
+                        if self.optimizer_selected != last {
+                            self.optimizer_selected = last;
+                            self.load_selected_optimizer_source();
+                        }
+                    }
+                }
                 3 => self.history_selected = self.cached_snapshots.len().saturating_sub(1),
                 _ => self.selected_index = self.filtered_networks().len().saturating_sub(1),
             },
@@ -723,19 +1124,100 @@ impl App {
             Action::ShowQr => self.open_qr_modal(),
             Action::Undo => self.spawn_undo_redo(true),
             Action::Redo => self.spawn_undo_redo(false),
+            Action::ApplyRuntime => {
+                if self.active_tab == 1 {
+                    let hint = self.selected_optimizer_preset_hint();
+                    self.spawn_apply_custom_optimizer(
+                        self.optimizer_draft.clone(),
+                        hint,
+                        ApplyMode::Runtime,
+                    );
+                }
+            }
             Action::ApplyPersistent => {
                 if self.active_tab == 1 {
-                    let preset = OptimizerPreset::all()[self.optimizer_selected];
-                    self.spawn_apply_optimizer(preset, ApplyMode::Persistent);
+                    let hint = self.selected_optimizer_preset_hint();
+                    self.spawn_apply_custom_optimizer(
+                        self.optimizer_draft.clone(),
+                        hint,
+                        ApplyMode::Persistent,
+                    );
+                }
+            }
+            Action::EditOptimizer => {
+                if self.active_tab == 1 {
+                    if !self.optimizer_focus_params {
+                        self.optimizer_focus_params = true;
+                    } else {
+                        self.open_optimizer_param_editor();
+                    }
+                }
+            }
+            Action::AddOptimizerParam => {
+                if self.active_tab == 1 {
+                    self.input_mode = InputMode::Password;
+                    self.modal = Modal::AddSysctlParam {
+                        key: "net.".into(),
+                        value: String::new(),
+                        focus_field: 0,
+                        error: None,
+                    };
+                }
+            }
+            Action::DeleteOptimizerParam => {
+                if self.active_tab == 1
+                    && self.optimizer_focus_params
+                    && self.optimizer_param_selected > 0
+                {
+                    let sys_idx = self.optimizer_param_selected - 1;
+                    if sys_idx < self.optimizer_draft.sysctl.len() {
+                        self.optimizer_draft.sysctl.remove(sys_idx);
+                        self.optimizer_dirty = true;
+                        let max_idx = self.optimizer_draft.sysctl.len();
+                        self.optimizer_param_selected = self.optimizer_param_selected.min(max_idx);
+                    }
+                }
+            }
+            Action::SaveOptimizerProfile => {
+                if self.active_tab == 1 {
+                    let default_name = self
+                        .optimizer_draft
+                        .name
+                        .to_lowercase()
+                        .replace([' ', '/'], "-")
+                        .trim_matches('-')
+                        .to_string();
+                    self.input_mode = InputMode::Password;
+                    self.modal = Modal::SaveProfile {
+                        name: if default_name.is_empty() {
+                            "custom-tuning".into()
+                        } else {
+                            default_name
+                        },
+                        mode: ApplyMode::Runtime,
+                        focus_field: 0,
+                        error: None,
+                    };
                 }
             }
             Action::StartHotspot => {
-                self.input_mode = InputMode::Password;
-                self.modal = Modal::Hotspot {
-                    ssid: "yanm-hotspot".into(),
-                    password: Zeroizing::new(String::new()),
-                    focus_field: 0,
-                };
+                if self.active_hotspot.is_some() {
+                    self.modal = Modal::HotspotInfo;
+                } else {
+                    self.input_mode = InputMode::Password;
+                    self.modal = Modal::Hotspot {
+                        ssid: "yanm-hotspot".into(),
+                        password: Zeroizing::new(String::new()),
+                        share_wifi: true,
+                        focus_field: 0,
+                    };
+                }
+            }
+            Action::StopHotspot => self.spawn_stop_hotspot(),
+            Action::ToggleHotspotSecret => {
+                if self.active_hotspot.is_some() {
+                    self.show_hotspot_password = !self.show_hotspot_password;
+                }
             }
             Action::ConnectHidden => {
                 let device_path = self
@@ -826,6 +1308,19 @@ impl App {
     }
 
     pub fn spawn_apply_optimizer(&self, preset: OptimizerPreset, mode: ApplyMode) {
+        self.spawn_apply_custom_optimizer(
+            CustomTuningConfig::from_preset(preset),
+            Some(preset),
+            mode,
+        );
+    }
+
+    pub fn spawn_apply_custom_optimizer(
+        &self,
+        config: CustomTuningConfig,
+        preset_hint: Option<OptimizerPreset>,
+        mode: ApplyMode,
+    ) {
         let priv_mgr = Arc::clone(&self.privilege);
         let store = Arc::clone(&self.snapshots);
         let backend = self.backend.clone();
@@ -837,8 +1332,15 @@ impl App {
             } else {
                 None
             };
-            let res =
-                apply_preset(preset, mode, wifi_iface.as_deref(), &priv_mgr, Some(&store)).await;
+            let res = apply_custom_tuning(
+                &config,
+                preset_hint,
+                mode,
+                wifi_iface.as_deref(),
+                &priv_mgr,
+                Some(&store),
+            )
+            .await;
 
             if let Err(err) = &res
                 && let Some(priv_err) = err.downcast_ref::<PrivilegeError>()
@@ -846,14 +1348,22 @@ impl App {
                 match priv_err {
                     PrivilegeError::AuthRequired => {
                         let _ = tx.send(BgEvent::PrivilegeNeeded {
-                            pending: PendingPrivOp::OptimizerApply { preset, mode },
+                            pending: PendingPrivOp::OptimizerApplyCustom {
+                                config,
+                                preset_hint,
+                                mode,
+                            },
                             error: None,
                         });
                         return;
                     }
                     PrivilegeError::AuthFailed(_) => {
                         let _ = tx.send(BgEvent::PrivilegeNeeded {
-                            pending: PendingPrivOp::OptimizerApply { preset, mode },
+                            pending: PendingPrivOp::OptimizerApplyCustom {
+                                config,
+                                preset_hint,
+                                mode,
+                            },
                             error: Some(tr("sudo.auth_failed")),
                         });
                         return;
@@ -873,6 +1383,25 @@ impl App {
         });
     }
 
+    fn open_optimizer_param_editor(&mut self) {
+        if self.optimizer_param_selected == 0 {
+            self.optimizer_draft.disable_wifi_power_save =
+                !self.optimizer_draft.disable_wifi_power_save;
+            self.optimizer_dirty = true;
+            return;
+        }
+        let idx = self.optimizer_param_selected - 1;
+        if let Some(param) = self.optimizer_draft.sysctl.get(idx) {
+            self.input_mode = InputMode::Password;
+            self.modal = Modal::EditSysctlParam {
+                index: idx,
+                key: param.key.clone(),
+                value: param.value.clone(),
+                error: None,
+            };
+        }
+    }
+
     fn spawn_connect_enterprise(&mut self, ssid: &str, creds: EnterpriseCredentials) {
         let Some(ap) = self.networks.iter().find(|a| a.ssid == ssid).cloned() else {
             return;
@@ -882,41 +1411,181 @@ impl App {
         };
         let tx = self.bg_tx.clone();
         let ssid_owned = ap.ssid.clone();
-        self.status_message = Some(format!("Connecting (802.1X) to {ssid_owned}..."));
+        self.status_message = Some(tr("conn.connecting_eap").replace("%{ssid}", &ssid_owned));
+        let ok_msg = tr("conn.connected_eap").replace("%{ssid}", &ssid_owned);
         tokio::spawn(async move {
             let res = backend
                 .connect_enterprise(&ap, &creds)
                 .await
-                .map(|()| format!("Connected (802.1X) to {ssid_owned}"));
+                .map(|()| ok_msg);
             let _ = tx.send(BgEvent::OpResult(res));
         });
     }
 
     fn spawn_start_hotspot(&mut self, cfg: HotspotConfig) {
         let Some(backend) = self.backend.clone() else {
-            self.status_message = Some("D-Bus unavailable".into());
+            self.status_message = Some(tr("common.dbus_unavailable"));
             return;
         };
+        let priv_mgr = Arc::clone(&self.privilege);
         let tx = self.bg_tx.clone();
         let ssid = cfg.ssid.clone();
-        self.status_message = Some(format!("Starting hotspot {ssid}..."));
+        self.status_message = Some(tr("hotspot.starting").replace("%{ssid}", &ssid));
         tokio::spawn(async move {
-            let res = backend
-                .start_hotspot(&cfg)
-                .await
-                .map(|payload| (ssid, payload));
+            let res = backend.start_hotspot_with_privilege(&cfg, &priv_mgr).await;
+            if let Err(err) = &res {
+                if let Some(dep) = err.downcast_ref::<MissingHotspotDepsError>() {
+                    let _ = tx.send(BgEvent::DepsMissing {
+                        packages: dep.packages.clone(),
+                        command: dep.install_hint.clone(),
+                        cfg,
+                    });
+                    return;
+                }
+                if let Some(priv_err) = err.downcast_ref::<PrivilegeError>() {
+                    match priv_err {
+                        PrivilegeError::AuthRequired => {
+                            let _ = tx.send(BgEvent::PrivilegeNeeded {
+                                pending: PendingPrivOp::StartHotspot(cfg),
+                                error: None,
+                            });
+                            return;
+                        }
+                        PrivilegeError::AuthFailed(_) => {
+                            let _ = tx.send(BgEvent::PrivilegeNeeded {
+                                pending: PendingPrivOp::StartHotspot(cfg),
+                                error: Some(tr("sudo.auth_failed")),
+                            });
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let _ = tx.send(BgEvent::HotspotStarted(res));
         });
     }
 
+    fn spawn_install_hotspot_deps(&mut self, packages: Vec<String>, cfg: HotspotConfig) {
+        let priv_mgr = Arc::clone(&self.privilege);
+        let tx = self.bg_tx.clone();
+        self.status_message = Some(tr("deps.installing").replace("%{pkgs}", &packages.join(", ")));
+        tokio::spawn(async move {
+            let res = install_hotspot_packages(&packages, &priv_mgr).await;
+            if let Err(err) = &res
+                && let Some(priv_err) = err.downcast_ref::<PrivilegeError>()
+            {
+                match priv_err {
+                    PrivilegeError::AuthRequired => {
+                        let _ = tx.send(BgEvent::PrivilegeNeeded {
+                            pending: PendingPrivOp::InstallDepsAndStartHotspot { packages, cfg },
+                            error: None,
+                        });
+                        return;
+                    }
+                    PrivilegeError::AuthFailed(_) => {
+                        let _ = tx.send(BgEvent::PrivilegeNeeded {
+                            pending: PendingPrivOp::InstallDepsAndStartHotspot { packages, cfg },
+                            error: Some(tr("sudo.auth_failed")),
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = tx.send(BgEvent::DepsInstalled { result: res, cfg });
+        });
+    }
+
+    fn spawn_stop_hotspot(&mut self) {
+        let priv_mgr = Arc::clone(&self.privilege);
+        let tx = self.bg_tx.clone();
+
+        if let Some(hs) = self.active_hotspot.clone() {
+            if hs.active_conn_path == VIRTUAL_AP_ACTIVE_PATH {
+                self.status_message = Some(tr("hotspot.stopping").replace("%{ssid}", &hs.ssid));
+                tokio::spawn(async move {
+                    let res = stop_virtual_ap_hotspot(&priv_mgr).await;
+                    if let Err(err) = &res
+                        && let Some(priv_err) = err.downcast_ref::<PrivilegeError>()
+                    {
+                        match priv_err {
+                            PrivilegeError::AuthRequired => {
+                                let _ = tx.send(BgEvent::PrivilegeNeeded {
+                                    pending: PendingPrivOp::StopHotspot,
+                                    error: None,
+                                });
+                                return;
+                            }
+                            PrivilegeError::AuthFailed(_) => {
+                                let _ = tx.send(BgEvent::PrivilegeNeeded {
+                                    pending: PendingPrivOp::StopHotspot,
+                                    error: Some(tr("sudo.auth_failed")),
+                                });
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = tx.send(BgEvent::HotspotStopped(res));
+                });
+                return;
+            }
+            let Some(backend) = self.backend.clone() else {
+                self.status_message = Some(tr("common.dbus_unavailable"));
+                return;
+            };
+            self.status_message = Some(tr("hotspot.stopping").replace("%{ssid}", &hs.ssid));
+            tokio::spawn(async move {
+                let res = backend.stop_hotspot(&hs.active_conn_path).await;
+                let _ = tx.send(BgEvent::HotspotStopped(res));
+            });
+            return;
+        }
+
+        if Path::new("/sys/class/net").join(VIRTUAL_AP_IFACE).exists() {
+            self.status_message =
+                Some(tr("hotspot.cleaning_ap").replace("%{iface}", VIRTUAL_AP_IFACE));
+            tokio::spawn(async move {
+                let res = stop_virtual_ap_hotspot(&priv_mgr).await;
+                if let Err(err) = &res
+                    && let Some(priv_err) = err.downcast_ref::<PrivilegeError>()
+                {
+                    match priv_err {
+                        PrivilegeError::AuthRequired => {
+                            let _ = tx.send(BgEvent::PrivilegeNeeded {
+                                pending: PendingPrivOp::StopHotspot,
+                                error: None,
+                            });
+                            return;
+                        }
+                        PrivilegeError::AuthFailed(_) => {
+                            let _ = tx.send(BgEvent::PrivilegeNeeded {
+                                pending: PendingPrivOp::StopHotspot,
+                                error: Some(tr("sudo.auth_failed")),
+                            });
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = tx.send(BgEvent::HotspotStopped(res));
+            });
+            return;
+        }
+
+        self.status_message = Some(tr("hotspot.none_active"));
+    }
+
     fn spawn_connect_hidden(&mut self, device_path: String, ssid: String, pw: Zeroizing<String>) {
         let Some(backend) = self.backend.clone() else {
-            self.status_message = Some("D-Bus unavailable".into());
+            self.status_message = Some(tr("common.dbus_unavailable"));
             return;
         };
         let tx = self.bg_tx.clone();
         let display_ssid = ssid.clone();
-        self.status_message = Some(format!("Connecting to hidden SSID {display_ssid}..."));
+        self.status_message = Some(tr("conn.connecting_hidden").replace("%{ssid}", &display_ssid));
+        let ok_msg = tr("conn.connected_to").replace("%{ssid}", &display_ssid);
         tokio::spawn(async move {
             let sec = if pw.is_empty() {
                 WifiSecurity::Open
@@ -927,7 +1596,7 @@ impl App {
             let res = backend
                 .connect_hidden(&device_path, &ssid, sec, pw_opt)
                 .await
-                .map(|()| format!("Connected to {display_ssid}"));
+                .map(|()| ok_msg);
             let _ = tx.send(BgEvent::OpResult(res));
         });
     }
@@ -937,7 +1606,7 @@ impl App {
             && let Ok(lines) = portal_qr_lines(portal_url, self.icons.ascii)
         {
             self.modal = Modal::Qr {
-                title: "Captive Portal".into(),
+                title: tr("conn.captive_portal"),
                 lines,
                 subtitle: portal_url.clone(),
             };
@@ -1001,8 +1670,16 @@ impl App {
     fn activate_selected(&mut self) {
         match self.active_tab {
             1 => {
-                let preset = OptimizerPreset::all()[self.optimizer_selected];
-                self.spawn_apply_optimizer(preset, ApplyMode::Runtime);
+                if self.optimizer_focus_params {
+                    self.open_optimizer_param_editor();
+                } else {
+                    let hint = self.selected_optimizer_preset_hint();
+                    self.spawn_apply_custom_optimizer(
+                        self.optimizer_draft.clone(),
+                        hint,
+                        ApplyMode::Runtime,
+                    );
+                }
                 return;
             }
             2 => {
@@ -1109,12 +1786,13 @@ impl App {
         };
         let tx = self.bg_tx.clone();
         let ssid = ap.ssid.clone();
-        self.status_message = Some(format!("Connecting to {ssid}..."));
+        self.status_message = Some(tr("conn.connecting").replace("%{ssid}", &ssid));
+        let ok_msg = tr("conn.connected_to").replace("%{ssid}", &ssid);
         tokio::spawn(async move {
             let res = backend
                 .connect_wifi(&ap, pw.as_deref().map(String::as_str))
                 .await
-                .map(|()| format!("Connected to {ssid}"));
+                .map(|()| ok_msg);
             let _ = tx.send(BgEvent::OpResult(res));
         });
     }
@@ -1135,6 +1813,31 @@ impl App {
                     maybe_open_desktop_portal(url);
                 }
                 self.portal_url = portal;
+            }
+            BgEvent::HotspotRefreshed(hs) => {
+                self.active_hotspot = hs;
+            }
+            BgEvent::DepsMissing {
+                packages,
+                command,
+                cfg,
+            } => {
+                self.status_message = None;
+                self.modal = Modal::InstallDeps {
+                    packages,
+                    command,
+                    pending_hotspot: cfg,
+                };
+            }
+            BgEvent::DepsInstalled {
+                result: Ok(()),
+                cfg,
+            } => {
+                self.status_message = Some(tr("deps.installed"));
+                self.spawn_start_hotspot(cfg);
+            }
+            BgEvent::DepsInstalled { result: Err(e), .. } => {
+                self.status_message = Some(format!("{}: {e}", tr("deps.failed")));
             }
             BgEvent::OpResult(Ok(msg)) => {
                 self.status_message = Some(msg);
@@ -1214,8 +1917,17 @@ impl App {
                     match op {
                         PendingPrivOp::Undo => self.spawn_undo_redo(true),
                         PendingPrivOp::Redo => self.spawn_undo_redo(false),
-                        PendingPrivOp::OptimizerApply { preset, mode } => {
-                            self.spawn_apply_optimizer(preset, mode);
+                        PendingPrivOp::OptimizerApplyCustom {
+                            config,
+                            preset_hint,
+                            mode,
+                        } => {
+                            self.spawn_apply_custom_optimizer(config, preset_hint, mode);
+                        }
+                        PendingPrivOp::StartHotspot(cfg) => self.spawn_start_hotspot(cfg),
+                        PendingPrivOp::StopHotspot => self.spawn_stop_hotspot(),
+                        PendingPrivOp::InstallDepsAndStartHotspot { packages, cfg } => {
+                            self.spawn_install_hotspot_deps(packages, cfg);
                         }
                     }
                 }
@@ -1261,7 +1973,7 @@ impl App {
                         };
                         self.status_message = Some(
                             tr("opt.applied")
-                                .replace("%{preset}", rep.preset.display_name())
+                                .replace("%{preset}", &rep.label)
                                 .replace("%{mode}", mode_s),
                         );
                         self.last_apply_report = Some(rep);
@@ -1271,11 +1983,18 @@ impl App {
                     }
                 }
             }
-            BgEvent::HotspotStarted(Ok((ssid, payload))) => {
-                self.status_message = Some(format!("Hotspot active: {ssid}"));
+            BgEvent::HotspotStarted(Ok(info)) => {
+                let ssid = info.ssid.clone();
+                let payload = info.qr_payload();
+                self.active_hotspot = Some(info);
+                self.status_message = Some(
+                    tr("hotspot.active_status")
+                        .replace("%{ssid}", &ssid)
+                        .replace("%{note}", &tr("hotspot.persists_note")),
+                );
                 if let Ok(lines) = render_qr_lines(&payload, self.icons.ascii) {
                     self.modal = Modal::Qr {
-                        title: format!("Hotspot: {ssid}"),
+                        title: tr("hotspot.qr_title").replace("%{ssid}", &ssid),
                         lines,
                         subtitle: ssid,
                     };
@@ -1283,6 +2002,14 @@ impl App {
             }
             BgEvent::HotspotStarted(Err(e)) => {
                 self.status_message = Some(format!("Hotspot error: {e}"));
+            }
+            BgEvent::HotspotStopped(Ok(())) => {
+                self.active_hotspot = None;
+                self.status_message = Some(tr("hotspot.stopped"));
+                self.trigger_scan();
+            }
+            BgEvent::HotspotStopped(Err(e)) => {
+                self.status_message = Some(format!("Hotspot stop error: {e}"));
             }
             BgEvent::QrReady {
                 title,
@@ -1297,8 +2024,14 @@ impl App {
             }
             BgEvent::ProfilesLoaded(list, import_rep) => {
                 self.profiles = list;
+                let max_src = self.optimizer_sources().len().saturating_sub(1);
+                if self.optimizer_selected > max_src {
+                    self.optimizer_selected = max_src;
+                }
                 if let Some(rep) = import_rep.filter(|r| r.imported > 0) {
-                    self.status_message = Some(format!("Imported {} NM profile(s)", rep.imported));
+                    self.status_message = Some(
+                        tr("conn.imported_profiles").replace("%{count}", &rep.imported.to_string()),
+                    );
                 }
             }
         }
@@ -1817,5 +2550,221 @@ mod tests {
         terminal.draw(|f| views::draw(f, &app)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn hotspot_info_toggle_stop_and_custom_optimizer_profile_save_work() {
+        let _lock = crate::tui::LOCALE_TEST_LOCK.lock().unwrap();
+        let prev_loc = rust_i18n::locale().to_string();
+        rust_i18n::set_locale("en");
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let prof_dir =
+            std::env::temp_dir().join(format!("yanm-tui-opt-{}-{nanos}", std::process::id()));
+
+        struct HotspotMockBackend {
+            stopped: StdMutex<Vec<String>>,
+        }
+        impl NetworkBackend for HotspotMockBackend {
+            fn scan_wifi(&self) -> crate::core::nm_dbus::BoxFuture<'_, Result<Vec<AccessPoint>>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn connect_wifi<'a>(
+                &'a self,
+                _ap: &'a AccessPoint,
+                _password: Option<&'a str>,
+            ) -> crate::core::nm_dbus::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect_wifi<'a>(
+                &'a self,
+                _ap: &'a AccessPoint,
+            ) -> crate::core::nm_dbus::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn check_portal(&self) -> crate::core::nm_dbus::BoxFuture<'_, Result<Option<String>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn stop_hotspot<'a>(
+                &'a self,
+                path: &'a str,
+            ) -> crate::core::nm_dbus::BoxFuture<'a, Result<()>> {
+                self.stopped.lock().unwrap().push(path.to_string());
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let backend = Arc::new(HotspotMockBackend {
+            stopped: StdMutex::new(Vec::new()),
+        });
+        let priv_mgr = test_privilege();
+        priv_mgr.cache_password(Zeroizing::new("pw".into()));
+        let mut app = App::new_in_memory(Some(backend.clone()), true, priv_mgr);
+        app.profile_store = ProfileStore::new(prof_dir.clone());
+        app.active_hotspot = Some(ActiveHotspotInfo {
+            active_conn_path: "/org/freedesktop/NetworkManager/ActiveConnection/9".into(),
+            connection_name: "yanm-hotspot".into(),
+            ssid: "YanmShare".into(),
+            password: Some("secretpw".into()),
+            interface: "wlan1_mock".into(),
+            uplink_interface: Some("wlan0".into()),
+            uplink_ssid: Some("UpstreamWifi".into()),
+            ip_address: Some("10.42.0.1/24".into()),
+            band: Some("bg".into()),
+            channel: Some(13),
+            frequency: Some(2472),
+            security: WifiSecurity::Wpa2,
+            connected_clients: 2,
+            is_virtual_ap: true,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 32)).unwrap();
+        terminal.draw(|f| views::draw(f, &app)).unwrap();
+
+        // Toggle secret, open HotspotInfo modal, then stop hotspot
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert!(app.show_hotspot_password);
+        app.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+        assert!(matches!(app.modal, Modal::HotspotInfo));
+        terminal.draw(|f| views::draw(f, &app)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let ev = tokio::time::timeout(Duration::from_secs(1), app.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_bg_event(ev);
+        assert!(app.active_hotspot.is_none());
+        assert_eq!(
+            *backend.stopped.lock().unwrap(),
+            vec!["/org/freedesktop/NetworkManager/ActiveConnection/9"]
+        );
+
+        // Switch to Optimizer tab, edit parameter, add custom sysctl, delete, save profile
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert_eq!(app.active_tab, 1);
+
+        // Select High-Throughput preset (has 20-char "4096 131072 16777216" tcp_rmem) and render wide terminal
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let mut wide_term = Terminal::new(TestBackend::new(140, 34)).unwrap();
+        wide_term.draw(|f| views::draw(f, &app)).unwrap();
+        let buf_text: String = wide_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_text.contains("TCP Recv Window"));
+        assert!(buf_text.contains("4096 131072 16777216"));
+
+        // Hot-switch to zh-TW and verify localized preset/parameter text appears
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT));
+        assert_eq!(&*rust_i18n::locale(), "zh-TW");
+        let mut zh_term = Terminal::new(TestBackend::new(140, 34)).unwrap();
+        zh_term.draw(|f| views::draw(f, &app)).unwrap();
+        let zh_compact: String = zh_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+            .replace(' ', "");
+        assert!(
+            zh_compact.contains("TCP接收視窗"),
+            "zh_compact was: {zh_compact}"
+        );
+        assert!(zh_compact.contains("高吞吐量"));
+
+        // Verify DepsMissing opens InstallDeps modal, renders cleanly, Esc cancels
+        app.handle_bg_event(BgEvent::DepsMissing {
+            packages: vec!["hostapd".into()],
+            command: "sudo pacman -S --noconfirm --needed hostapd".into(),
+            cfg: HotspotConfig {
+                ssid: "TestHotspot".into(),
+                password: "password123".into(),
+                band: None,
+                share_wifi: true,
+            },
+        });
+        assert!(matches!(app.modal, Modal::InstallDeps { .. }));
+        zh_term.draw(|f| views::draw(f, &app)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+
+        // Reset back to "en" before editing
+        rust_i18n::set_locale("en");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(app.optimizer_focus_params);
+        terminal.draw(|f| views::draw(f, &app)).unwrap();
+
+        // Toggle wifi.power_save_off at param 0
+        let before_ps = app.optimizer_draft.disable_wifi_power_save;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.optimizer_draft.disable_wifi_power_save, !before_ps);
+        assert!(app.optimizer_dirty);
+
+        // Edit param 1 (net.core.default_qdisc -> cake)
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::EditSysctlParam { .. }));
+        terminal.draw(|f| views::draw(f, &app)).unwrap();
+        for _ in 0..10 {
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        for c in "cake".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.optimizer_draft.sysctl[0].value, "cake");
+
+        // Add custom net.core.somaxconn=4096
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::AddSysctlParam { .. }));
+        terminal.draw(|f| views::draw(f, &app)).unwrap();
+        for c in "core.somaxconn".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for c in "4096".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.optimizer_draft
+                .sysctl
+                .iter()
+                .any(|p| p.key == "net.core.somaxconn" && p.value == "4096")
+        );
+
+        // Save as profile "my-custom"
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert!(matches!(app.modal, Modal::SaveProfile { .. }));
+        terminal.draw(|f| views::draw(f, &app)).unwrap();
+        for _ in 0..40 {
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        for c in "my-custom".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        let loaded = app.profile_store.load("my-custom").unwrap();
+        assert!(!loaded.custom_sysctl.is_empty());
+
+        // Esc exits param focus without quitting app
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.optimizer_focus_params);
+        assert!(!app.should_quit);
+
+        let _ = std::fs::remove_dir_all(&prof_dir);
+        rust_i18n::set_locale(&prev_loc);
     }
 }

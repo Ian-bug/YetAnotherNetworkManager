@@ -1,16 +1,76 @@
 use crate::core::diagnostics::HopLatency;
 use crate::core::nm_dbus::{EapMethod, dbm_to_bars};
-use crate::core::optimizer::OptimizerPreset;
+use crate::core::optimizer::{
+    ApplyMode, OptimizerPreset, SysctlMeta, WIFI_POWER_SAVE_KEY, param_metadata, read_sysctl_key,
+};
 use crate::core::snapshot::{RiskLevel, SAFE_REVERT_SECS};
-use crate::tui::app::{App, InputMode, Modal};
+use crate::tui::app::{App, InputMode, Modal, OptimizerSource};
 use crate::tui::{fit_display_width, tr};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap,
+};
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
+
+fn localized_preset_name(preset: OptimizerPreset) -> String {
+    match preset {
+        OptimizerPreset::GamingLowLatency => tr("opt.preset_gaming_name"),
+        OptimizerPreset::HighThroughput => tr("opt.preset_throughput_name"),
+        OptimizerPreset::CachyOs => tr("opt.preset_cachyos_name"),
+    }
+}
+
+fn localized_preset_desc(preset: OptimizerPreset) -> String {
+    match preset {
+        OptimizerPreset::GamingLowLatency => tr("opt.preset_gaming_desc"),
+        OptimizerPreset::HighThroughput => tr("opt.preset_throughput_desc"),
+        OptimizerPreset::CachyOs => tr("opt.preset_cachyos_desc"),
+    }
+}
+
+fn localized_param_meta(key: &str) -> SysctlMeta {
+    let slug = match key {
+        WIFI_POWER_SAVE_KEY => Some("wifi_power_save_off"),
+        "net.core.default_qdisc" => Some("default_qdisc"),
+        "net.ipv4.tcp_congestion_control" => Some("tcp_congestion_control"),
+        "net.core.netdev_max_backlog" => Some("netdev_max_backlog"),
+        "net.core.somaxconn" => Some("somaxconn"),
+        "net.core.rmem_default" => Some("rmem_default"),
+        "net.core.rmem_max" => Some("rmem_max"),
+        "net.core.wmem_default" => Some("wmem_default"),
+        "net.core.wmem_max" => Some("wmem_max"),
+        "net.ipv4.tcp_rmem" => Some("tcp_rmem"),
+        "net.ipv4.tcp_wmem" => Some("tcp_wmem"),
+        "net.ipv4.tcp_fastopen" => Some("tcp_fastopen"),
+        "net.ipv4.tcp_mtu_probing" => Some("tcp_mtu_probing"),
+        "net.ipv4.tcp_slow_start_after_idle" => Some("tcp_slow_start_after_idle"),
+        "net.ipv4.tcp_keepalive_time" => Some("tcp_keepalive_time"),
+        "net.ipv4.tcp_keepalive_intvl" => Some("tcp_keepalive_intvl"),
+        "net.ipv4.tcp_keepalive_probes" => Some("tcp_keepalive_probes"),
+        "net.ipv4.tcp_notsent_lowat" => Some("tcp_notsent_lowat"),
+        _ => None,
+    };
+    if let Some(s) = slug {
+        SysctlMeta {
+            key: key.to_string(),
+            name: tr(&format!("param.{s}_name")),
+            description: tr(&format!("param.{s}_desc")),
+            recommended: tr(&format!("param.{s}_rec")),
+        }
+    } else {
+        let base = param_metadata(key);
+        SysctlMeta {
+            key: base.key,
+            name: base.name,
+            description: tr("param.custom_desc"),
+            recommended: tr("param.custom_rec"),
+        }
+    }
+}
 
 pub fn draw(frame: &mut Frame<'_>, app: &App) {
     let theme = app.current_theme();
@@ -57,8 +117,28 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         Modal::Hotspot {
             ssid,
             password,
+            share_wifi,
             focus_field,
-        } => draw_hotspot_modal(frame, app, ssid, password, *focus_field),
+        } => draw_hotspot_modal(frame, app, ssid, password, *share_wifi, *focus_field),
+        Modal::HotspotInfo => draw_hotspot_info_modal(frame, app),
+        Modal::InstallDeps {
+            packages, command, ..
+        } => draw_install_deps_modal(frame, app, packages, command),
+        Modal::EditSysctlParam {
+            key, value, error, ..
+        } => draw_edit_sysctl_modal(frame, app, key, value, error.as_deref()),
+        Modal::AddSysctlParam {
+            key,
+            value,
+            focus_field,
+            error,
+        } => draw_add_sysctl_modal(frame, app, key, value, *focus_field, error.as_deref()),
+        Modal::SaveProfile {
+            name,
+            mode,
+            focus_field,
+            error,
+        } => draw_save_profile_modal(frame, app, name, *mode, *focus_field, error.as_deref()),
         Modal::HiddenWifi {
             ssid,
             password,
@@ -147,6 +227,81 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let theme = app.current_theme();
+    let (hs_area_opt, list_area) = if app.active_hotspot.is_some() && area.height >= 10 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(5), Constraint::Min(5)])
+            .split(area);
+        (Some(split[0]), split[1])
+    } else {
+        (None, area)
+    };
+
+    if let (Some(hs_area), Some(hs)) = (hs_area_opt, &app.active_hotspot) {
+        let pw_display = match &hs.password {
+            Some(p) if app.show_hotspot_password => p.clone(),
+            Some(_) => "********".into(),
+            None => tr("common.open"),
+        };
+        let band_ch = match (&hs.band, hs.channel) {
+            (Some(b), Some(ch)) => format!("{b} / ch {ch}"),
+            (Some(b), None) => b.clone(),
+            (None, Some(ch)) => format!("ch {ch}"),
+            (None, None) => "--".into(),
+        };
+        let uplink = match (&hs.uplink_interface, &hs.uplink_ssid) {
+            (Some(iface), Some(ssid)) => format!("{iface} ({ssid})"),
+            (Some(iface), None) => iface.clone(),
+            (None, Some(ssid)) => ssid.clone(),
+            (None, None) => "--".into(),
+        };
+        let lines = vec![
+            Line::from(format!(
+                "SSID: {}  |  {}: {}  |  {}: {}  |  {}: {}",
+                hs.ssid,
+                tr("hotspot.label_sec"),
+                hs.security.label(),
+                tr("hotspot.label_pass"),
+                pw_display,
+                tr("hotspot.label_clients"),
+                hs.connected_clients
+            )),
+            Line::from(format!(
+                "{}: {}  |  IP: {}  |  {}: {}  |  {}: {}",
+                tr("hotspot.label_iface"),
+                hs.interface,
+                hs.ip_address.as_deref().unwrap_or("--"),
+                tr("hotspot.label_band_ch"),
+                band_ch,
+                tr("hotspot.label_forwarding"),
+                uplink
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "{}  |  {}",
+                    tr("hotspot.persists_note"),
+                    tr("hotspot.banner_actions")
+                ),
+                Style::default().fg(theme.muted),
+            )),
+        ];
+        let hs_p = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.success))
+                    .title(Span::styled(
+                        format!(" {} {} ", app.icons.wifi, tr("hotspot.active_title")),
+                        Style::default()
+                            .fg(theme.success)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+            )
+            .style(Style::default().fg(theme.fg))
+            .wrap(Wrap { trim: true });
+        frame.render_widget(hs_p, hs_area);
+    }
+
     let filtered = app.filtered_networks();
 
     let mut block_title = format!(" {} ", tr("app.tab_connections"));
@@ -182,11 +337,11 @@ fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .block(block)
             .style(Style::default().fg(theme.muted))
             .alignment(Alignment::Center);
-        frame.render_widget(p, area);
+        frame.render_widget(p, list_area);
         return;
     }
 
-    let ssid_col_width = area.width.saturating_sub(62).max(16) as usize;
+    let ssid_col_width = list_area.width.saturating_sub(62).max(16) as usize;
 
     let header = Row::new(vec![
         Cell::from(" "),
@@ -265,7 +420,7 @@ fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
     .header(header)
     .block(block);
 
-    frame.render_widget(table, area);
+    frame.render_widget(table, list_area);
 }
 
 fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -274,22 +429,23 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),
-            Constraint::Min(7),
-            Constraint::Length(5),
+            Constraint::Min(8),
+            Constraint::Length(3),
         ])
         .split(area);
 
     let t = &app.tuning_status;
     let live_text = format!(
-        "CC: {}  |  qdisc: {}  |  TFO: {}  |  rmem_max: {}  |  99-yanm.conf: {}",
+        "CC: {}  |  qdisc: {}  |  TFO: {}  |  rmem_max: {}  |  wmem_max: {}  |  99-yanm.conf: {}",
         t.congestion_control,
         t.default_qdisc,
         t.tcp_fastopen,
         t.rmem_max,
+        t.wmem_max,
         if t.persistent_conf_exists {
-            "yes"
+            tr("common.yes")
         } else {
-            "no"
+            tr("common.no")
         }
     );
     let live_p = Paragraph::new(live_text)
@@ -308,14 +464,35 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .wrap(Wrap { trim: true });
     frame.render_widget(live_p, chunks[0]);
 
-    let presets = OptimizerPreset::all();
-    let desc_width = area.width.saturating_sub(36).max(20) as usize;
-    let rows: Vec<Row<'_>> = presets
+    let mid_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
+        .split(chunks[1]);
+
+    // Left Pane: Presets/Profiles table (top) + Preset description box (bottom)
+    let left_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(5)])
+        .split(mid_chunks[0]);
+
+    let sources = app.optimizer_sources();
+    let src_width = left_chunks[0].width.saturating_sub(6).max(16) as usize;
+    let prof_badge = tr("opt.badge_profile");
+    let left_rows: Vec<Row<'_>> = sources
         .iter()
         .enumerate()
-        .map(|(idx, preset)| {
+        .map(|(idx, src)| {
             let selected = idx == app.optimizer_selected;
             let marker = if selected { app.icons.connected } else { " " };
+            let label = match src {
+                OptimizerSource::Preset(p) => localized_preset_name(*p),
+                OptimizerSource::LiveSystem => tr("opt.live_preset"),
+                OptimizerSource::SavedProfile(p_idx) => app
+                    .profiles
+                    .get(*p_idx)
+                    .map(|p| format!("[{prof_badge}] {}", p.name))
+                    .unwrap_or_else(|| format!("[{prof_badge}]")),
+            };
             let style = if selected {
                 Style::default()
                     .bg(theme.surface)
@@ -326,58 +503,269 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             };
             Row::new(vec![
                 Cell::from(marker),
-                Cell::from(fit_display_width(preset.display_name(), 24)),
-                Cell::from(fit_display_width(preset.description(), desc_width)),
+                Cell::from(fit_display_width(&label, src_width)),
             ])
             .style(style)
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(2),
-            Constraint::Length(24),
-            Constraint::Min(20),
-        ],
-    )
-    .block(
+    let left_border = if app.optimizer_focus_params {
+        theme.border
+    } else {
+        theme.accent
+    };
+    let left_table = Table::new(left_rows, [Constraint::Length(2), Constraint::Min(14)]).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.border))
+            .border_style(Style::default().fg(left_border))
             .title(Span::styled(
-                format!(" {} ", tr("opt.presets_title")),
+                format!(" {} ", tr("opt.presets_short")),
                 Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
             )),
     );
-    frame.render_widget(table, chunks[1]);
+    let mut left_state = TableState::default().with_selected(Some(app.optimizer_selected));
+    frame.render_stateful_widget(left_table, left_chunks[0], &mut left_state);
 
-    let profile_names = if app.profiles.is_empty() {
-        "none".to_string()
-    } else {
-        app.profiles
-            .iter()
-            .take(6)
-            .map(|p| p.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+    let preset_desc = match sources.get(app.optimizer_selected) {
+        Some(OptimizerSource::Preset(p)) => localized_preset_desc(*p),
+        Some(OptimizerSource::LiveSystem) => tr("opt.live_preset_desc"),
+        Some(OptimizerSource::SavedProfile(p_idx)) => app
+            .profiles
+            .get(*p_idx)
+            .map(|p| {
+                tr("opt.saved_profile_desc")
+                    .replace("%{name}", &p.name)
+                    .replace("%{count}", &p.custom_sysctl.len().to_string())
+                    .replace(
+                        "%{ps}",
+                        &if p.disable_wifi_power_save.unwrap_or(false) {
+                            tr("common.yes")
+                        } else {
+                            tr("common.no")
+                        },
+                    )
+            })
+            .unwrap_or_default(),
+        None => String::new(),
     };
-    let prof_p = Paragraph::new(format!(
-        "{} profile(s): {profile_names}",
+    let desc_p = Paragraph::new(preset_desc)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border))
+                .title(Span::styled(
+                    format!(" {} ", tr("opt.preset_desc_title")),
+                    Style::default().fg(theme.muted),
+                )),
+        )
+        .style(Style::default().fg(theme.fg))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(desc_p, left_chunks[1]);
+
+    // Right Pane: Parameters Table (top) + Selected Parameter Detail Box (bottom)
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(8), Constraint::Length(5)])
+        .split(mid_chunks[1]);
+
+    let val_col_width = 21usize;
+    let avail = right_chunks[0]
+        .width
+        .saturating_sub(6)
+        .saturating_sub(2 + (val_col_width as u16) * 2) as usize;
+    let name_col_width = (avail * 52 / 100).clamp(16, 26);
+    let key_col_width = avail.saturating_sub(name_col_width).max(12);
+
+    let param_header = Row::new(vec![
+        Cell::from(" "),
+        Cell::from(fit_display_width(&tr("opt.col_name"), name_col_width)),
+        Cell::from(fit_display_width(&tr("opt.col_key"), key_col_width)),
+        Cell::from(fit_display_width(&tr("opt.col_target"), val_col_width)),
+        Cell::from(fit_display_width(&tr("opt.col_live"), val_col_width)),
+    ])
+    .style(
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let mut param_rows = Vec::with_capacity(app.optimizer_draft.sysctl.len() + 1);
+    let ps_selected = app.optimizer_focus_params && app.optimizer_param_selected == 0;
+    let ps_meta = localized_param_meta(WIFI_POWER_SAVE_KEY);
+    let ps_target = if app.optimizer_draft.disable_wifi_power_save {
+        "true"
+    } else {
+        "false"
+    };
+    param_rows.push(
+        Row::new(vec![
+            Cell::from(if ps_selected {
+                app.icons.connected
+            } else {
+                " "
+            }),
+            Cell::from(fit_display_width(&ps_meta.name, name_col_width)),
+            Cell::from(fit_display_width(WIFI_POWER_SAVE_KEY, key_col_width)),
+            Cell::from(fit_display_width(ps_target, val_col_width)),
+            Cell::from(fit_display_width("-", val_col_width)),
+        ])
+        .style(if ps_selected {
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        }),
+    );
+
+    for (i, p) in app.optimizer_draft.sysctl.iter().enumerate() {
+        let row_idx = i + 1;
+        let selected = app.optimizer_focus_params && app.optimizer_param_selected == row_idx;
+        let meta = localized_param_meta(&p.key);
+        let live_val = read_sysctl_key(&p.key).unwrap_or_else(|| "--".into());
+        let differs = live_val != "--" && live_val != p.value;
+        let style = if selected {
+            Style::default()
+                .bg(theme.surface)
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if differs {
+            Style::default().fg(theme.warning)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        param_rows.push(
+            Row::new(vec![
+                Cell::from(if selected { app.icons.connected } else { " " }),
+                Cell::from(fit_display_width(&meta.name, name_col_width)),
+                Cell::from(fit_display_width(&p.key, key_col_width)),
+                Cell::from(fit_display_width(&p.value, val_col_width)),
+                Cell::from(fit_display_width(&live_val, val_col_width)),
+            ])
+            .style(style),
+        );
+    }
+
+    let right_border = if app.optimizer_focus_params {
+        theme.accent
+    } else {
+        theme.border
+    };
+    let dirty_badge = if app.optimizer_dirty { " *" } else { "" };
+    let draft_title = match app.selected_optimizer_preset_hint() {
+        Some(p) => localized_preset_name(p),
+        None if !app.optimizer_dirty
+            && matches!(
+                sources.get(app.optimizer_selected),
+                Some(OptimizerSource::LiveSystem)
+            ) =>
+        {
+            tr("opt.live_preset")
+        }
+        _ => app.optimizer_draft.name.clone(),
+    };
+    let right_table = Table::new(
+        param_rows,
+        [
+            Constraint::Length(2),
+            Constraint::Length(name_col_width as u16),
+            Constraint::Length(key_col_width as u16),
+            Constraint::Length(val_col_width as u16),
+            Constraint::Min(val_col_width as u16),
+        ],
+    )
+    .header(param_header)
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(right_border))
+            .title(Span::styled(
+                format!(
+                    " {}: {}{} ",
+                    tr("opt.params_title"),
+                    draft_title,
+                    dirty_badge
+                ),
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            )),
+    );
+    let mut right_state = TableState::default().with_selected(Some(app.optimizer_param_selected));
+    frame.render_stateful_widget(right_table, right_chunks[0], &mut right_state);
+
+    // Parameter Detail Box for currently highlighted parameter
+    let (sel_key, sel_target, sel_live) = if app.optimizer_param_selected == 0 {
+        (
+            WIFI_POWER_SAVE_KEY.to_string(),
+            ps_target.to_string(),
+            "-".to_string(),
+        )
+    } else if let Some(p) = app
+        .optimizer_draft
+        .sysctl
+        .get(app.optimizer_param_selected - 1)
+    {
+        (
+            p.key.clone(),
+            p.value.clone(),
+            read_sysctl_key(&p.key).unwrap_or_else(|| "--".into()),
+        )
+    } else {
+        (
+            WIFI_POWER_SAVE_KEY.to_string(),
+            ps_target.to_string(),
+            "-".into(),
+        )
+    };
+    let sel_meta = localized_param_meta(&sel_key);
+    let detail_lines = vec![
+        Line::from(Span::styled(
+            format!("{} ({})", sel_meta.name, sel_meta.key),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            sel_meta.description,
+            Style::default().fg(theme.fg),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "{}: {sel_target}  |  {}: {sel_live}  |  {}: {}",
+                tr("opt.label_target"),
+                tr("opt.label_live"),
+                tr("opt.label_recommended"),
+                sel_meta.recommended
+            ),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+    let detail_p = Paragraph::new(detail_lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border))
+                .title(Span::styled(
+                    format!(" {} ", tr("opt.detail_title")),
+                    Style::default().fg(theme.accent),
+                )),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(detail_p, right_chunks[1]);
+
+    let hint_p = Paragraph::new(format!(
+        "{} | {}: {}",
+        tr("opt.controls_hint"),
+        tr("opt.label_profiles"),
         app.profiles.len()
     ))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.border))
-            .title(Span::styled(
-                format!(" {} ", tr("opt.profiles_title")),
-                Style::default().fg(theme.muted),
-            )),
+            .border_style(Style::default().fg(theme.border)),
     )
-    .style(Style::default().fg(theme.muted))
-    .wrap(Wrap { trim: true });
-    frame.render_widget(prof_p, chunks[2]);
+    .style(Style::default().fg(theme.muted));
+    frame.render_widget(hint_p, chunks[2]);
 }
 
 fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -409,9 +797,9 @@ fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let hops_table = Table::new(
         vec![
-            hop_row("Gateway", &d.gateway),
-            hop_row("WAN", &d.wan),
-            hop_row("DNS", &d.dns),
+            hop_row(&tr("diag.gateway"), &d.gateway),
+            hop_row(&tr("diag.wan"), &d.wan),
+            hop_row(&tr("diag.dns"), &d.dns),
         ],
         [
             Constraint::Length(14),
@@ -445,9 +833,10 @@ fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
             "B" | "C" => theme.warning,
             _ => theme.error,
         };
+        let samples_lbl = tr("diag.samples");
         vec![
             Line::from(format!(
-                "{}: {:.1} ms ({} samples)  |  {}: {:.1} ms ({} samples)",
+                "{}: {:.1} ms ({} {samples_lbl})  |  {}: {:.1} ms ({} {samples_lbl})",
                 tr("diag.idle"),
                 b.idle_avg_ms,
                 b.samples_idle,
@@ -536,8 +925,8 @@ fn draw_history(frame: &mut Frame<'_>, app: &App, area: Rect) {
             let active = idx < app.snapshot_cursor;
             let marker = if active { app.icons.connected } else { " " };
             let risk_label = match entry.risk {
-                RiskLevel::Low => "LOW",
-                RiskLevel::High => "HIGH",
+                RiskLevel::Low => tr("history.risk_low"),
+                RiskLevel::High => tr("history.risk_high"),
             };
             let (nm_c, sys_c, file_c) = entry.diff.summary_counts();
             let changes = format!("nm:{nm_c} sys:{sys_c} file:{file_c}");
@@ -561,7 +950,7 @@ fn draw_history(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Cell::from(fit_display_width(&format!("#{}", entry.id), 6)),
                 Cell::from(fit_display_width(&ts_str, 12)),
                 Cell::from(fit_display_width(&entry.description, action_col_width)),
-                Cell::from(fit_display_width(risk_label, 10)),
+                Cell::from(fit_display_width(&risk_label, 10)),
                 Cell::from(fit_display_width(&changes, 20)),
             ])
             .style(style)
@@ -715,12 +1104,13 @@ fn draw_enterprise_modal(
             Style::default().fg(theme.muted),
         )),
         Line::from(Span::styled(
-            format!("EAP Method: [{}]", eap.label()),
+            format!("{}: [{}]", tr("enterprise.field_eap"), eap.label()),
             field_style(0),
         )),
         Line::from(Span::styled(
             format!(
-                "Identity: {}{}",
+                "{}: {}{}",
+                tr("enterprise.field_identity"),
                 identity,
                 if focus_field == 1 { "_" } else { "" }
             ),
@@ -728,7 +1118,8 @@ fn draw_enterprise_modal(
         )),
         Line::from(Span::styled(
             format!(
-                "Password: {}{}",
+                "{}: {}{}",
+                tr("enterprise.field_password"),
                 masked,
                 if focus_field == 2 { "_" } else { "" }
             ),
@@ -757,10 +1148,11 @@ fn draw_hotspot_modal(
     app: &App,
     ssid: &str,
     password: &Zeroizing<String>,
+    share_wifi: bool,
     focus_field: usize,
 ) {
     let theme = app.current_theme();
-    let area = centered_rect(68, 7, frame.area());
+    let area = centered_rect(72, 8, frame.area());
     frame.render_widget(Clear, area);
 
     let masked = "*".repeat(password.chars().count());
@@ -774,10 +1166,21 @@ fn draw_hotspot_modal(
         }
     };
 
+    let share_label = format!(
+        "{}: [{}]",
+        tr("hotspot.share_wifi_label"),
+        if share_wifi {
+            tr("common.on")
+        } else {
+            tr("common.off")
+        }
+    );
+
     let lines = vec![
         Line::from(Span::styled(
             format!(
-                "Hotspot SSID: {}{}",
+                "{}: {}{}",
+                tr("hotspot.field_ssid"),
                 ssid,
                 if focus_field == 0 { "_" } else { "" }
             ),
@@ -785,12 +1188,14 @@ fn draw_hotspot_modal(
         )),
         Line::from(Span::styled(
             format!(
-                "WPA2 Password (>=8 chars): {}{}",
+                "{}: {}{}",
+                tr("hotspot.field_password"),
                 masked,
                 if focus_field == 1 { "_" } else { "" }
             ),
             field_style(1),
         )),
+        Line::from(Span::styled(share_label, field_style(2))),
         Line::from(Span::styled(
             tr("hotspot.hint"),
             Style::default().fg(theme.muted),
@@ -804,6 +1209,306 @@ fn draw_hotspot_modal(
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} {} ", app.icons.wifi, tr("hotspot.title"))),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(p, area);
+}
+
+fn draw_hotspot_info_modal(frame: &mut Frame<'_>, app: &App) {
+    let Some(hs) = &app.active_hotspot else {
+        return;
+    };
+    let theme = app.current_theme();
+    let area = centered_rect(72, 11, frame.area());
+    frame.render_widget(Clear, area);
+
+    let pw = match &hs.password {
+        Some(p) if app.show_hotspot_password => p.clone(),
+        Some(_) => tr("hotspot.pass_hidden_hint"),
+        None => tr("hotspot.open_no_pass"),
+    };
+    let band_ch = match (&hs.band, hs.channel, hs.frequency) {
+        (Some(b), Some(ch), Some(f)) => format!("{b} / ch {ch} ({f} MHz)"),
+        (Some(b), Some(ch), None) => format!("{b} / ch {ch}"),
+        (_, Some(ch), _) => format!("ch {ch}"),
+        _ => "--".into(),
+    };
+    let uplink = match (&hs.uplink_interface, &hs.uplink_ssid) {
+        (Some(i), Some(s)) => format!("{i} (Wi-Fi: {s})"),
+        (Some(i), None) => i.clone(),
+        _ => "--".into(),
+    };
+
+    let lines = vec![
+        Line::from(format!(
+            "SSID: {}   {}: {}",
+            hs.ssid,
+            tr("hotspot.label_sec"),
+            hs.security.label()
+        )),
+        Line::from(format!("{}: {pw}", tr("hotspot.label_pass"))),
+        Line::from(format!(
+            "{}: {}   IP: {}",
+            tr("hotspot.label_iface"),
+            hs.interface,
+            hs.ip_address.as_deref().unwrap_or("--")
+        )),
+        Line::from(format!(
+            "{}: {band_ch}   {}: {}",
+            tr("hotspot.label_band_ch"),
+            tr("hotspot.label_clients"),
+            hs.connected_clients
+        )),
+        Line::from(format!("{}: {uplink}", tr("hotspot.label_forwarding"))),
+        Line::from(Span::styled(
+            tr("hotspot.persists_note"),
+            Style::default().fg(theme.success),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            tr("hotspot.info_hint"),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.success))
+                .style(Style::default().bg(theme.surface).fg(theme.fg))
+                .title(format!(" {} {} ", app.icons.wifi, tr("hotspot.info_title"))),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(p, area);
+}
+
+fn draw_install_deps_modal(frame: &mut Frame<'_>, app: &App, packages: &[String], command: &str) {
+    let theme = app.current_theme();
+    let area = centered_rect(76, 10, frame.area());
+    frame.render_widget(Clear, area);
+
+    let prompt = tr("deps.prompt").replace("%{pkgs}", &packages.join(", "));
+    let lines = vec![
+        Line::from(Span::styled(prompt, Style::default().fg(theme.fg))),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("{}: {command}", tr("deps.cmd_label")),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            tr("deps.hint"),
+            Style::default().fg(theme.accent),
+        )),
+    ];
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.warning))
+                .style(Style::default().bg(theme.surface).fg(theme.fg))
+                .title(format!(" {} {} ", app.icons.wifi, tr("deps.title"))),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(p, area);
+}
+
+fn draw_edit_sysctl_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    key: &str,
+    value: &str,
+    error: Option<&str>,
+) {
+    let theme = app.current_theme();
+    let area = centered_rect(76, 10, frame.area());
+    frame.render_widget(Clear, area);
+
+    let meta = localized_param_meta(key);
+    let live = read_sysctl_key(key).unwrap_or_else(|| "--".into());
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("{} ({})", meta.name, meta.key),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            meta.description,
+            Style::default().fg(theme.fg),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "{}: {live}  |  {}: {}",
+                tr("opt.label_live"),
+                tr("opt.label_recommended"),
+                meta.recommended
+            ),
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("{}: {value}_", tr("opt.field_value")),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    if let Some(err) = error {
+        lines.push(Line::from(Span::styled(
+            err,
+            Style::default().fg(theme.error),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr("opt.edit_hint"),
+            Style::default().fg(theme.muted),
+        )));
+    }
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.surface).fg(theme.fg))
+                .title(format!(" {} ", tr("opt.edit_title"))),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(p, area);
+}
+
+fn draw_add_sysctl_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    key: &str,
+    value: &str,
+    focus_field: usize,
+    error: Option<&str>,
+) {
+    let theme = app.current_theme();
+    let area = centered_rect(70, 7, frame.area());
+    frame.render_widget(Clear, area);
+
+    let field_style = |idx: usize| {
+        if focus_field == idx {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        }
+    };
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "{}: {}{}",
+                tr("opt.field_key"),
+                key,
+                if focus_field == 0 { "_" } else { "" }
+            ),
+            field_style(0),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "{}: {}{}",
+                tr("opt.field_value"),
+                value,
+                if focus_field == 1 { "_" } else { "" }
+            ),
+            field_style(1),
+        )),
+    ];
+    if let Some(err) = error {
+        lines.push(Line::from(Span::styled(
+            err,
+            Style::default().fg(theme.error),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr("opt.add_hint"),
+            Style::default().fg(theme.muted),
+        )));
+    }
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.surface).fg(theme.fg))
+                .title(format!(" {} ", tr("opt.add_title"))),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(p, area);
+}
+
+fn draw_save_profile_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    name: &str,
+    mode: ApplyMode,
+    focus_field: usize,
+    error: Option<&str>,
+) {
+    let theme = app.current_theme();
+    let area = centered_rect(72, 7, frame.area());
+    frame.render_widget(Clear, area);
+
+    let field_style = |idx: usize| {
+        if focus_field == idx {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        }
+    };
+    let mode_label = match mode {
+        ApplyMode::Runtime => tr("opt.mode_runtime"),
+        ApplyMode::Persistent => tr("opt.mode_persistent"),
+    };
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "{}: {}{}",
+                tr("opt.field_profile_name"),
+                name,
+                if focus_field == 0 { "_" } else { "" }
+            ),
+            field_style(0),
+        )),
+        Line::from(Span::styled(
+            format!("{}: [{mode_label}]", tr("opt.field_apply_mode")),
+            field_style(1),
+        )),
+    ];
+    if let Some(err) = error {
+        lines.push(Line::from(Span::styled(
+            err,
+            Style::default().fg(theme.error),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            tr("opt.save_hint"),
+            Style::default().fg(theme.muted),
+        )));
+    }
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.surface).fg(theme.fg))
+                .title(format!(" {} ", tr("opt.save_title"))),
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(p, area);
@@ -833,12 +1538,18 @@ fn draw_hidden_wifi_modal(
 
     let lines = vec![
         Line::from(Span::styled(
-            format!("SSID: {}{}", ssid, if focus_field == 0 { "_" } else { "" }),
+            format!(
+                "{}: {}{}",
+                tr("hidden.field_ssid"),
+                ssid,
+                if focus_field == 0 { "_" } else { "" }
+            ),
             field_style(0),
         )),
         Line::from(Span::styled(
             format!(
-                "Password: {}{}",
+                "{}: {}{}",
+                tr("hidden.field_password"),
                 masked,
                 if focus_field == 1 { "_" } else { "" }
             ),

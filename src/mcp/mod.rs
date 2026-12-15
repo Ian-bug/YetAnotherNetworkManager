@@ -44,18 +44,7 @@ impl LockoutContext {
 }
 
 pub fn validate_sysctl_key(key: &str) -> std::result::Result<(), String> {
-    if !key.starts_with("net.") || key.len() <= 4 {
-        return Err(format!(
-            "Refused sysctl key '{key}': only 'net.*' network sysctl keys are allowed"
-        ));
-    }
-    if !key
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err(format!("Refused sysctl key '{key}': invalid characters"));
-    }
-    Ok(())
+    crate::core::optimizer::validate_sysctl_key(key)
 }
 
 pub fn check_sysctl_lockout(
@@ -126,6 +115,9 @@ pub fn check_profile_lockout(
                 ));
             }
         }
+    }
+    for param in &profile.custom_sysctl {
+        check_sysctl_lockout(&param.key, &param.value, ctx, force)?;
     }
     Ok(())
 }
@@ -589,6 +581,7 @@ mod tests {
                 active_conn_path: Some("/active/1".into()),
             }],
             connected_calls: StdMutex::new(Vec::new()),
+            hotspot: StdMutex::new(None),
         });
         let priv_mgr = Arc::new(PrivilegeManager::with_runner(
             Duration::from_secs(60),
@@ -694,6 +687,8 @@ mod tests {
                     dns: vec![],
                     optimizer_preset: None,
                     optimizer_mode: None,
+                    custom_sysctl: Vec::new(),
+                    disable_wifi_power_save: None,
                 },
                 true,
             )
@@ -783,6 +778,51 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&forced_undo).unwrap()["result"]["isError"],
+            false
+        );
+
+        // Profile containing custom_sysctl touching default/SSH interface eth0 is blocked unless force=true
+        srv.ctx
+            .profile_store
+            .save(
+                &YanmProfile {
+                    name: "custom-eth0".into(),
+                    source: "user".into(),
+                    nm_uuid: None,
+                    connection_type: "optimizer".into(),
+                    ssid: None,
+                    interface: None,
+                    ipv4_method: None,
+                    static_ip: None,
+                    gateway: None,
+                    dns: vec![],
+                    optimizer_preset: None,
+                    optimizer_mode: Some(ApplyMode::Runtime),
+                    custom_sysctl: vec![crate::core::optimizer::CustomSysctlParam {
+                        key: "net.ipv4.conf.eth0.rp_filter".into(),
+                        value: "1".into(),
+                    }],
+                    disable_wifi_power_save: None,
+                },
+                true,
+            )
+            .unwrap();
+
+        let blocked_custom = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"apply_profile","arguments":{"name":"custom-eth0"}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&blocked_custom).unwrap()["result"]["isError"],
+            true
+        );
+
+        let forced_custom = srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"apply_profile","arguments":{"name":"custom-eth0","force":true}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&forced_custom).unwrap()["result"]["isError"],
             false
         );
     }
