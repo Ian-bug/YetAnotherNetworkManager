@@ -62,10 +62,10 @@ pub struct ProfileApplyResult {
 }
 
 pub fn default_profiles_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("yanm/profiles");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("yanm/profiles");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".config/yanm/profiles")
@@ -76,10 +76,8 @@ pub fn sanitize_profile_filename(name: &str) -> String {
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
             slug.push(ch);
-        } else if ch.is_whitespace() || ch == '.' {
-            if !slug.ends_with('-') && !slug.is_empty() {
-                slug.push('-');
-            }
+        } else if (ch.is_whitespace() || ch == '.') && !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
         }
     }
     let trimmed = slug.trim_matches('-').to_string();
@@ -125,10 +123,10 @@ impl ProfileStore {
 
         let mut profiles = Vec::new();
         for path in paths {
-            if let Ok(text) = fs::read_to_string(&path) {
-                if let Ok(p) = toml::from_str::<YanmProfile>(&text) {
-                    profiles.push(p);
-                }
+            if let Ok(text) = fs::read_to_string(&path)
+                && let Ok(p) = toml::from_str::<YanmProfile>(&text)
+            {
+                profiles.push(p);
             }
         }
         Ok(profiles)
@@ -237,7 +235,9 @@ impl ProfileStore {
 mod tests {
     use super::*;
     use crate::core::nm_dbus::{AccessPoint, BoxFuture, WifiSecurity};
-    use crate::core::privilege::{BoxFuture as PrivFuture, CommandOutput, PrivilegeError, PrivilegedRunner};
+    use crate::core::privilege::{
+        BoxFuture as PrivFuture, CommandOutput, PrivilegeError, PrivilegedRunner,
+    };
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use zeroize::Zeroizing;
@@ -254,10 +254,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        TempDirGuard(std::env::temp_dir().join(format!(
-            "yanm-prof-{label}-{}-{nanos}",
-            std::process::id()
-        )))
+        TempDirGuard(
+            std::env::temp_dir().join(format!("yanm-prof-{label}-{}-{nanos}", std::process::id())),
+        )
     }
 
     struct MockBackend {

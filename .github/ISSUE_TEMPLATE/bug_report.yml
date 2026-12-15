@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a bug in yanm (TUI, CLI, or MCP server)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thank you for reporting an issue. Never paste real Wi-Fi passwords/PSKs,
+        private keys, or unredacted `snapshots.db` contents.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the problem.
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - TUI (default)
+        - CLI (subcommand)
+        - MCP (--mcp)
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Distro, kernel version, NetworkManager version, terminal/SSH client.
+      placeholder: |
+        - Distro: Arch / CachyOS
+        - Kernel: 6.x
+        - NetworkManager: 1.x
+        - Session: Wayland / X11 / SSH
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `yanm ...`
+        2. Press / invoke ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Output / Logs
+      description: Output from `yanm status --json` or stderr (redact any `P:...;` password fields).
+      render: text

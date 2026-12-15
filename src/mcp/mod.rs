@@ -106,13 +106,12 @@ pub fn check_profile_lockout(
     if ctx.ssh_active {
         if let (Some(target_ssid), Some(active_ssid)) =
             (profile.ssid.as_deref(), ctx.active_wifi_ssid.as_deref())
+            && target_ssid != active_ssid
         {
-            if target_ssid != active_ssid {
-                return Err(format!(
-                    "Anti-lockout guardrail: profile '{}' switches Wi-Fi from active '{}' to '{}' under SSH (pass force=true to override)",
-                    profile.name, active_ssid, target_ssid
-                ));
-            }
+            return Err(format!(
+                "Anti-lockout guardrail: profile '{}' switches Wi-Fi from active '{}' to '{}' under SSH (pass force=true to override)",
+                profile.name, active_ssid, target_ssid
+            ));
         }
         if let (Some(prof_iface), Some(def_iface)) = (
             profile.interface.as_deref(),
@@ -204,7 +203,11 @@ impl McpServer {
         let req: JsonRpcRequest = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
-                return Some(json_rpc_err(Value::Null, -32700, &format!("Parse error: {e}")));
+                return Some(json_rpc_err(
+                    Value::Null,
+                    -32700,
+                    &format!("Parse error: {e}"),
+                ));
             }
         };
 
@@ -229,7 +232,11 @@ impl McpServer {
             "tools/list" => Some(json_rpc_ok(id, json!({ "tools": tool_definitions() }))),
             "tools/call" => {
                 let Some(name) = req.params.get("name").and_then(|v| v.as_str()) else {
-                    return Some(json_rpc_err(id, -32602, "Missing required 'name' parameter"));
+                    return Some(json_rpc_err(
+                        id,
+                        -32602,
+                        "Missing required 'name' parameter",
+                    ));
                 };
                 let args = req
                     .params
@@ -316,7 +323,10 @@ impl McpServer {
 
     async fn tool_apply_profile(&self, args: Value) -> (Value, bool) {
         let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-            return (json!({ "error": "Missing required string parameter 'name'" }), true);
+            return (
+                json!({ "error": "Missing required string parameter 'name'" }),
+                true,
+            );
         };
         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -606,6 +616,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn mcp_handshake_tools_list_and_english_json_under_cjk_locale() {
         let _lock = crate::tui::LOCALE_TEST_LOCK.lock().unwrap();
         let prev = rust_i18n::locale().to_string();

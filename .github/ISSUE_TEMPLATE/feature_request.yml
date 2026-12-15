@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose a new feature, preset, or improvement for yanm
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow or network task does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior, CLI flag, TUI key, or MCP tool.
+    validations:
+      required: true
+  - type: checkboxes
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - label: core (D-Bus, optimizer, profiles, snapshots, privilege, diagnostics)
+        - label: tui (views, keymap, themes, icons)
+        - label: cli
+        - label: mcp
+        - label: locales
+        - label: themes

@@ -12,8 +12,8 @@ use crate::core::optimizer::{
 use crate::core::privilege::{DEFAULT_TTL, PrivilegeError, PrivilegeManager};
 use crate::core::profile::{ImportReport, ProfileStore, YanmProfile};
 use crate::core::snapshot::{
-    BoxFuture, DEFAULT_MAX_ENTRIES, NmConnectionDiff, RiskLevel, SAFE_REVERT_SECS,
-    SafeRevertGuard, SafeRevertOutcome, SnapshotApplier, SnapshotEntry, SnapshotStore, StateDiff,
+    BoxFuture, DEFAULT_MAX_ENTRIES, NmConnectionDiff, RiskLevel, SAFE_REVERT_SECS, SafeRevertGuard,
+    SafeRevertOutcome, SnapshotApplier, SnapshotEntry, SnapshotStore, StateDiff,
     SystemSnapshotApplier, default_db_path,
 };
 use crate::tui::icons::Icons;
@@ -156,7 +156,8 @@ impl SnapshotApplier for TuiSnapshotApplier {
                 for nm in &diff.nm_connections {
                     if nm.before.get("state").and_then(|v| v.as_deref()) == Some("connected") {
                         let cached = self.last_disconnected_ap.lock().unwrap().clone();
-                        if let Some(ap) = cached.filter(|a| a.ssid == nm.name || a.ap_path == nm.uuid)
+                        if let Some(ap) =
+                            cached.filter(|a| a.ssid == nm.name || a.ap_path == nm.uuid)
                         {
                             backend.connect_wifi(&ap, None).await?;
                         }
@@ -174,7 +175,8 @@ impl SnapshotApplier for TuiSnapshotApplier {
                 for nm in &diff.nm_connections {
                     if nm.after.get("state").and_then(|v| v.as_deref()) == Some("disconnected") {
                         let cached = self.last_disconnected_ap.lock().unwrap().clone();
-                        if let Some(ap) = cached.filter(|a| a.ssid == nm.name || a.ap_path == nm.uuid)
+                        if let Some(ap) =
+                            cached.filter(|a| a.ssid == nm.name || a.ap_path == nm.uuid)
                         {
                             backend.disconnect_wifi(&ap).await?;
                         }
@@ -234,7 +236,14 @@ impl App {
         let privilege = Arc::new(PrivilegeManager::new(DEFAULT_TTL));
         let profile_store = ProfileStore::default_store();
         let prober: Arc<dyn DiagnosticProber> = Arc::new(SystemDiagnosticProber);
-        Self::with_deps(backend, force_ascii, store, privilege, profile_store, prober)
+        Self::with_deps(
+            backend,
+            force_ascii,
+            store,
+            privilege,
+            profile_store,
+            prober,
+        )
     }
 
     pub fn new_in_memory(
@@ -245,7 +254,14 @@ impl App {
         let store = SnapshotStore::in_memory(DEFAULT_MAX_ENTRIES);
         let profile_store = ProfileStore::new(PathBuf::from("/nonexistent-yanm-test-profiles"));
         let prober: Arc<dyn DiagnosticProber> = Arc::new(SystemDiagnosticProber);
-        Self::with_deps(backend, force_ascii, store, privilege, profile_store, prober)
+        Self::with_deps(
+            backend,
+            force_ascii,
+            store,
+            privilege,
+            profile_store,
+            prober,
+        )
     }
 
     fn with_deps(
@@ -330,7 +346,9 @@ impl App {
         let q = self.filter_query.to_lowercase();
         self.networks
             .iter()
-            .filter(|ap| fuzzy_match(&ap.ssid.to_lowercase(), &q) || ap.bssid.to_lowercase().contains(&q))
+            .filter(|ap| {
+                fuzzy_match(&ap.ssid.to_lowercase(), &q) || ap.bssid.to_lowercase().contains(&q)
+            })
             .collect()
     }
 
@@ -397,12 +415,9 @@ impl App {
         let prober = Arc::clone(&self.prober);
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
-            let res = run_bufferbloat_test(
-                prober,
-                Duration::from_secs(5),
-                Duration::from_millis(250),
-            )
-            .await;
+            let res =
+                run_bufferbloat_test(prober, Duration::from_secs(5), Duration::from_millis(250))
+                    .await;
             let _ = tx.send(BgEvent::BufferbloatFinished(res));
         });
     }
@@ -769,33 +784,33 @@ impl App {
                 guard.redo(&*applier).await
             };
 
-            if let Err(err) = &op_res {
-                if let Some(priv_err) = err.downcast_ref::<PrivilegeError>() {
-                    match priv_err {
-                        PrivilegeError::AuthRequired => {
-                            let _ = tx.send(BgEvent::PrivilegeNeeded {
-                                pending: if is_undo {
-                                    PendingPrivOp::Undo
-                                } else {
-                                    PendingPrivOp::Redo
-                                },
-                                error: None,
-                            });
-                            return;
-                        }
-                        PrivilegeError::AuthFailed(_) => {
-                            let _ = tx.send(BgEvent::PrivilegeNeeded {
-                                pending: if is_undo {
-                                    PendingPrivOp::Undo
-                                } else {
-                                    PendingPrivOp::Redo
-                                },
-                                error: Some(tr("sudo.auth_failed")),
-                            });
-                            return;
-                        }
-                        _ => {}
+            if let Err(err) = &op_res
+                && let Some(priv_err) = err.downcast_ref::<PrivilegeError>()
+            {
+                match priv_err {
+                    PrivilegeError::AuthRequired => {
+                        let _ = tx.send(BgEvent::PrivilegeNeeded {
+                            pending: if is_undo {
+                                PendingPrivOp::Undo
+                            } else {
+                                PendingPrivOp::Redo
+                            },
+                            error: None,
+                        });
+                        return;
                     }
+                    PrivilegeError::AuthFailed(_) => {
+                        let _ = tx.send(BgEvent::PrivilegeNeeded {
+                            pending: if is_undo {
+                                PendingPrivOp::Undo
+                            } else {
+                                PendingPrivOp::Redo
+                            },
+                            error: Some(tr("sudo.auth_failed")),
+                        });
+                        return;
+                    }
+                    _ => {}
                 }
             }
 
@@ -822,34 +837,28 @@ impl App {
             } else {
                 None
             };
-            let res = apply_preset(
-                preset,
-                mode,
-                wifi_iface.as_deref(),
-                &priv_mgr,
-                Some(&store),
-            )
-            .await;
+            let res =
+                apply_preset(preset, mode, wifi_iface.as_deref(), &priv_mgr, Some(&store)).await;
 
-            if let Err(err) = &res {
-                if let Some(priv_err) = err.downcast_ref::<PrivilegeError>() {
-                    match priv_err {
-                        PrivilegeError::AuthRequired => {
-                            let _ = tx.send(BgEvent::PrivilegeNeeded {
-                                pending: PendingPrivOp::OptimizerApply { preset, mode },
-                                error: None,
-                            });
-                            return;
-                        }
-                        PrivilegeError::AuthFailed(_) => {
-                            let _ = tx.send(BgEvent::PrivilegeNeeded {
-                                pending: PendingPrivOp::OptimizerApply { preset, mode },
-                                error: Some(tr("sudo.auth_failed")),
-                            });
-                            return;
-                        }
-                        _ => {}
+            if let Err(err) = &res
+                && let Some(priv_err) = err.downcast_ref::<PrivilegeError>()
+            {
+                match priv_err {
+                    PrivilegeError::AuthRequired => {
+                        let _ = tx.send(BgEvent::PrivilegeNeeded {
+                            pending: PendingPrivOp::OptimizerApply { preset, mode },
+                            error: None,
+                        });
+                        return;
                     }
+                    PrivilegeError::AuthFailed(_) => {
+                        let _ = tx.send(BgEvent::PrivilegeNeeded {
+                            pending: PendingPrivOp::OptimizerApply { preset, mode },
+                            error: Some(tr("sudo.auth_failed")),
+                        });
+                        return;
+                    }
+                    _ => {}
                 }
             }
 
@@ -924,18 +933,23 @@ impl App {
     }
 
     fn open_qr_modal(&mut self) {
-        if let Some(portal_url) = &self.portal_url {
-            if let Ok(lines) = portal_qr_lines(portal_url, self.icons.ascii) {
-                self.modal = Modal::Qr {
-                    title: "Captive Portal".into(),
-                    lines,
-                    subtitle: portal_url.clone(),
-                };
-                return;
-            }
+        if let Some(portal_url) = &self.portal_url
+            && let Ok(lines) = portal_qr_lines(portal_url, self.icons.ascii)
+        {
+            self.modal = Modal::Qr {
+                title: "Captive Portal".into(),
+                lines,
+                subtitle: portal_url.clone(),
+            };
+            return;
         }
 
-        let Some(ap) = self.filtered_networks().get(self.selected_index).copied().cloned() else {
+        let Some(ap) = self
+            .filtered_networks()
+            .get(self.selected_index)
+            .copied()
+            .cloned()
+        else {
             return;
         };
         let subtitle = format!(
@@ -949,28 +963,29 @@ impl App {
         );
         let title = tr("qr.title");
 
-        if ap.saved && ap.security.requires_password() {
-            if let Some(backend) = self.backend.clone() {
-                let tx = self.bg_tx.clone();
-                let ascii = self.icons.ascii;
-                tokio::spawn(async move {
-                    let psk = backend.get_wifi_psk(&ap.ssid).await.ok().flatten();
-                    let payload = wifi_qr_payload(
-                        &ap.ssid,
-                        ap.security,
-                        psk.as_deref().map(String::as_str),
-                        ap.hidden,
-                    );
-                    if let Ok(lines) = render_qr_lines(&payload, ascii) {
-                        let _ = tx.send(BgEvent::QrReady {
-                            title,
-                            lines,
-                            subtitle,
-                        });
-                    }
-                });
-                return;
-            }
+        if ap.saved
+            && ap.security.requires_password()
+            && let Some(backend) = self.backend.clone()
+        {
+            let tx = self.bg_tx.clone();
+            let ascii = self.icons.ascii;
+            tokio::spawn(async move {
+                let psk = backend.get_wifi_psk(&ap.ssid).await.ok().flatten();
+                let payload = wifi_qr_payload(
+                    &ap.ssid,
+                    ap.security,
+                    psk.as_deref().map(String::as_str),
+                    ap.hidden,
+                );
+                if let Ok(lines) = render_qr_lines(&payload, ascii) {
+                    let _ = tx.send(BgEvent::QrReady {
+                        title,
+                        lines,
+                        subtitle,
+                    });
+                }
+            });
+            return;
         }
 
         let payload = wifi_qr_payload(&ap.ssid, ap.security, None, ap.hidden);
@@ -998,7 +1013,12 @@ impl App {
             _ => return,
         }
 
-        let Some(ap) = self.filtered_networks().get(self.selected_index).copied().cloned() else {
+        let Some(ap) = self
+            .filtered_networks()
+            .get(self.selected_index)
+            .copied()
+            .cloned()
+        else {
             return;
         };
 
@@ -1017,7 +1037,10 @@ impl App {
                             nm_connections: vec![NmConnectionDiff {
                                 uuid: ap.ap_path.clone(),
                                 name: ssid.clone(),
-                                before: BTreeMap::from([("state".into(), Some("connected".into()))]),
+                                before: BTreeMap::from([(
+                                    "state".into(),
+                                    Some("connected".into()),
+                                )]),
                                 after: BTreeMap::from([(
                                     "state".into(),
                                     Some("disconnected".into()),
@@ -1026,11 +1049,7 @@ impl App {
                             ..Default::default()
                         };
                         let mut guard = store.lock().await;
-                        match guard.record(
-                            format!("Disconnect {ssid}"),
-                            RiskLevel::High,
-                            diff,
-                        ) {
+                        match guard.record(format!("Disconnect {ssid}"), RiskLevel::High, diff) {
                             Ok(entry) => {
                                 let entries = guard.entries().to_vec();
                                 let cursor = guard.cursor();
@@ -1279,8 +1298,7 @@ impl App {
             BgEvent::ProfilesLoaded(list, import_rep) => {
                 self.profiles = list;
                 if let Some(rep) = import_rep.filter(|r| r.imported > 0) {
-                    self.status_message =
-                        Some(format!("Imported {} NM profile(s)", rep.imported));
+                    self.status_message = Some(format!("Imported {} NM profile(s)", rep.imported));
                 }
             }
         }
@@ -1449,7 +1467,8 @@ mod tests {
             &'a self,
             _program: &'a str,
             _args: &'a [&'a str],
-        ) -> crate::core::privilege::BoxFuture<'a, std::result::Result<CommandOutput, PrivilegeError>> {
+        ) -> crate::core::privilege::BoxFuture<'a, std::result::Result<CommandOutput, PrivilegeError>>
+        {
             Box::pin(async {
                 Ok(CommandOutput {
                     status_code: 0,
@@ -1463,7 +1482,8 @@ mod tests {
             _password: &'a str,
             _program: &'a str,
             _args: &'a [&'a str],
-        ) -> crate::core::privilege::BoxFuture<'a, std::result::Result<CommandOutput, PrivilegeError>> {
+        ) -> crate::core::privilege::BoxFuture<'a, std::result::Result<CommandOutput, PrivilegeError>>
+        {
             Box::pin(async {
                 Ok(CommandOutput {
                     status_code: 0,

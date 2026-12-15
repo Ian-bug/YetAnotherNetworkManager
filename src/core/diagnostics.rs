@@ -57,12 +57,13 @@ pub fn parse_proc_net_route(content: &str) -> Option<(String, String)> {
         let gw_hex = cols[2];
         let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
         // RTF_UP (0x1) | RTF_GATEWAY (0x2)
-        if dest == "00000000" && (flags & 0x3) == 0x3 {
-            if let Ok(raw) = u32::from_str_radix(gw_hex, 16) {
-                let ip = Ipv4Addr::from(u32::from_be(raw));
-                if !ip.is_unspecified() {
-                    return Some((iface.to_string(), ip.to_string()));
-                }
+        if dest == "00000000"
+            && (flags & 0x3) == 0x3
+            && let Ok(raw) = u32::from_str_radix(gw_hex, 16)
+        {
+            let ip = Ipv4Addr::from(u32::from_be(raw));
+            if !ip.is_unspecified() {
+                return Some((iface.to_string(), ip.to_string()));
             }
         }
     }
@@ -168,14 +169,12 @@ impl DiagnosticProber for SystemDiagnosticProber {
                     .output(),
             )
             .await
+                && let Ok(output) = out
+                && output.status.success()
             {
-                if let Ok(output) = out {
-                    if output.status.success() {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        if let Some(rtt) = parse_ping_rtt_ms(&stdout) {
-                            return Ok(rtt);
-                        }
-                    }
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(rtt) = parse_ping_rtt_ms(&stdout) {
+                    return Ok(rtt);
                 }
             }
 
@@ -444,13 +443,10 @@ wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0";
         assert_eq!(snap.wan.rtt_ms, Some(12.0));
         assert_eq!(snap.dns.rtt_ms, Some(8.2));
 
-        let bloat = run_bufferbloat_test(
-            prober,
-            Duration::from_millis(80),
-            Duration::from_millis(15),
-        )
-        .await
-        .unwrap();
+        let bloat =
+            run_bufferbloat_test(prober, Duration::from_millis(80), Duration::from_millis(15))
+                .await
+                .unwrap();
         assert_eq!(bloat.idle_avg_ms, 12.0);
         assert_eq!(bloat.loaded_avg_ms, 42.0);
         assert!((bloat.bloat_delta_ms - 30.0).abs() < 0.01);

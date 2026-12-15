@@ -160,10 +160,10 @@ pub struct SnapshotStore {
 }
 
 pub fn default_db_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("yanm/snapshots.db");
-        }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("yanm/snapshots.db");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".local/share/yanm/snapshots.db")
@@ -490,7 +490,10 @@ mod tests {
         assert_eq!(store.entries().last().unwrap().id, 205);
 
         let size_bytes = fs::metadata(&path).unwrap().len();
-        assert!(size_bytes < 1_000_000, "compressed db too large: {size_bytes}");
+        assert!(
+            size_bytes < 1_000_000,
+            "compressed db too large: {size_bytes}"
+        );
 
         let reloaded = SnapshotStore::open(path, DEFAULT_MAX_ENTRIES).unwrap();
         assert_eq!(reloaded.entries(), store.entries());
@@ -523,7 +526,11 @@ mod tests {
         // Branch after undo discards redo tail
         store.undo(&applier).await.unwrap();
         store
-            .record("branch", RiskLevel::High, sample_sysctl_diff("k3", "x", "y"))
+            .record(
+                "branch",
+                RiskLevel::High,
+                sample_sysctl_diff("k3", "x", "y"),
+            )
             .unwrap();
         assert!(!store.can_redo());
         assert_eq!(store.entries().len(), 2);

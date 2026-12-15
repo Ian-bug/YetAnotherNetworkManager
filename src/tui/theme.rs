@@ -88,44 +88,46 @@ impl Theme {
         }
         list.push(Self::ansi_auto());
 
-        if let Some(dir) = user_themes_dir() {
-            if let Ok(entries) = fs::read_dir(dir) {
-                let mut paths: Vec<PathBuf> = entries
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
-                    .collect();
-                paths.sort();
-                for path in paths {
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        if let Ok(theme) = Self::from_toml_str(&content) {
-                            list.push(theme);
-                        }
-                    }
+        if let Some(dir) = user_themes_dir()
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Ok(content) = fs::read_to_string(&path)
+                    && let Ok(theme) = Self::from_toml_str(&content)
+                {
+                    list.push(theme);
                 }
             }
         }
 
         // If terminal has no truecolor support, put ANSI 16 Auto first
-        if !supports_truecolor() {
-            if let Some(pos) = list.iter().position(|t| t.name == "ANSI 16 Auto") {
-                let ansi = list.remove(pos);
-                list.insert(0, ansi);
-            }
+        if !supports_truecolor()
+            && let Some(pos) = list.iter().position(|t| t.name == "ANSI 16 Auto")
+        {
+            let ansi = list.remove(pos);
+            list.insert(0, ansi);
         }
         list
     }
 }
 
 fn supports_truecolor() -> bool {
-    let ct = std::env::var("COLORTERM").unwrap_or_default().to_ascii_lowercase();
+    let ct = std::env::var("COLORTERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     ct.contains("truecolor") || ct.contains("24bit")
 }
 
 fn user_themes_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("yanm/themes"));
-        }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("yanm/themes"));
     }
     std::env::var("HOME")
         .ok()

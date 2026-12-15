@@ -202,7 +202,10 @@ pub trait NetworkBackend: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    fn get_wifi_psk<'a>(&'a self, _ssid: &'a str) -> BoxFuture<'a, Result<Option<Zeroizing<String>>>> {
+    fn get_wifi_psk<'a>(
+        &'a self,
+        _ssid: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Zeroizing<String>>>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -310,7 +313,11 @@ pub fn render_qr_lines(payload: &str, ascii_only: bool) -> Result<Vec<String>> {
             let mut row = String::with_capacity((max - min) as usize);
             for x in min..max {
                 let top = is_dark(x, y);
-                let bottom = if y + 1 < max { is_dark(x, y + 1) } else { false };
+                let bottom = if y + 1 < max {
+                    is_dark(x, y + 1)
+                } else {
+                    false
+                };
                 let ch = match (top, bottom) {
                     (true, true) => '█',
                     (true, false) => '▀',
@@ -474,7 +481,10 @@ impl NetworkBackend for ZbusNmBackend {
                         .get_prop(ap_str, NM_AP_IFACE, "Frequency")
                         .await
                         .unwrap_or(0);
-                    let flags: u32 = self.get_prop(ap_str, NM_AP_IFACE, "Flags").await.unwrap_or(0);
+                    let flags: u32 = self
+                        .get_prop(ap_str, NM_AP_IFACE, "Flags")
+                        .await
+                        .unwrap_or(0);
                     let wpa: u32 = self
                         .get_prop(ap_str, NM_AP_IFACE, "WpaFlags")
                         .await
@@ -484,7 +494,8 @@ impl NetworkBackend for ZbusNmBackend {
                         .await
                         .unwrap_or(0);
 
-                    let connected = !active_ap.is_empty() && active_ap != "/" && active_ap == ap_str;
+                    let connected =
+                        !active_ap.is_empty() && active_ap != "/" && active_ap == ap_str;
                     let saved = !hidden && saved_ssids.contains(&ssid_bytes);
                     results.push(AccessPoint {
                         ssid,
@@ -514,22 +525,23 @@ impl NetworkBackend for ZbusNmBackend {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             // Check existing saved connection matching SSID first when no new password supplied
-            if password.is_none() && !ap.hidden {
-                if let Ok(saved) = self.find_saved_wifi_connection(&ap.ssid).await {
-                    let dev = OwnedObjectPath::try_from(ap.device_path.as_str())?;
-                    let spec = OwnedObjectPath::try_from(ap.ap_path.as_str())?;
-                    self.conn
-                        .call_method(
-                            Some(NM_DEST),
-                            NM_PATH,
-                            Some(NM_IFACE),
-                            "ActivateConnection",
-                            &(saved, dev, spec),
-                        )
-                        .await
-                        .context("ActivateConnection failed")?;
-                    return Ok(());
-                }
+            if password.is_none()
+                && !ap.hidden
+                && let Ok(saved) = self.find_saved_wifi_connection(&ap.ssid).await
+            {
+                let dev = OwnedObjectPath::try_from(ap.device_path.as_str())?;
+                let spec = OwnedObjectPath::try_from(ap.ap_path.as_str())?;
+                self.conn
+                    .call_method(
+                        Some(NM_DEST),
+                        NM_PATH,
+                        Some(NM_IFACE),
+                        "ActivateConnection",
+                        &(saved, dev, spec),
+                    )
+                    .await
+                    .context("ActivateConnection failed")?;
+                return Ok(());
             }
 
             let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
@@ -863,7 +875,10 @@ impl NetworkBackend for ZbusNmBackend {
         })
     }
 
-    fn get_wifi_psk<'a>(&'a self, ssid: &'a str) -> BoxFuture<'a, Result<Option<Zeroizing<String>>>> {
+    fn get_wifi_psk<'a>(
+        &'a self,
+        ssid: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Zeroizing<String>>>> {
         Box::pin(async move {
             let conn_path = self.find_saved_wifi_connection(ssid).await?;
             let secrets: HashMap<String, HashMap<String, OwnedValue>> = self
@@ -955,12 +970,10 @@ impl ZbusNmBackend {
             if let Some(raw_ssid) = settings
                 .get("802-11-wireless")
                 .and_then(|wifi| wifi.get("ssid"))
+                && let Ok(cloned) = raw_ssid.try_clone()
+                && let Ok(bytes) = Vec::<u8>::try_from(cloned)
             {
-                if let Ok(cloned) = raw_ssid.try_clone() {
-                    if let Ok(bytes) = Vec::<u8>::try_from(cloned) {
-                        profiles.push((path, bytes));
-                    }
-                }
+                profiles.push((path, bytes));
             }
         }
         Ok(profiles)
@@ -1096,7 +1109,10 @@ mod tests {
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].ap_path, "/ap/2");
 
-        backend.connect_wifi(&scanned[0], Some("secret")).await.unwrap();
+        backend
+            .connect_wifi(&scanned[0], Some("secret"))
+            .await
+            .unwrap();
         let after_conn = backend.scan_wifi().await.unwrap();
         assert!(after_conn[0].connected);
 

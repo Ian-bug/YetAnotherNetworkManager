@@ -65,8 +65,7 @@ mod tests {
         let mcp_args = Args::try_parse_from(["yanm", "--mcp"]).unwrap();
         assert!(mcp_args.mcp);
 
-        let prof_args =
-            Args::try_parse_from(["yanm", "profile", "apply", "gaming"]).unwrap();
+        let prof_args = Args::try_parse_from(["yanm", "profile", "apply", "gaming"]).unwrap();
         assert!(matches!(
             prof_args.command,
             Some(CliCommand::Profile {

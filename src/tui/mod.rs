@@ -64,12 +64,12 @@ fn load_user_locale_overrides() -> HashMap<String, HashMap<String, String>> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(val) = toml::from_str::<toml::Value>(&text) {
-                let mut flat = HashMap::new();
-                flatten_toml("", &val, &mut flat);
-                all.insert(stem.to_string(), flat);
-            }
+        if let Ok(text) = fs::read_to_string(&path)
+            && let Ok(val) = toml::from_str::<toml::Value>(&text)
+        {
+            let mut flat = HashMap::new();
+            flatten_toml("", &val, &mut flat);
+            all.insert(stem.to_string(), flat);
         }
     }
     all

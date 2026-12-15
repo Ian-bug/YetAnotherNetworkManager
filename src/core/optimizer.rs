@@ -56,11 +56,7 @@ pub struct ApplyReport {
 
 impl OptimizerPreset {
     pub fn all() -> &'static [Self] {
-        &[
-            Self::GamingLowLatency,
-            Self::HighThroughput,
-            Self::CachyOs,
-        ]
+        &[Self::GamingLowLatency, Self::HighThroughput, Self::CachyOs]
     }
 
     pub fn id(self) -> &'static str {
@@ -169,8 +165,7 @@ pub fn read_current_tuning_status() -> TuningStatus {
             .unwrap_or_else(|| "unknown".into()),
         default_qdisc: read_sysctl_key("net.core.default_qdisc")
             .unwrap_or_else(|| "unknown".into()),
-        tcp_fastopen: read_sysctl_key("net.ipv4.tcp_fastopen")
-            .unwrap_or_else(|| "unknown".into()),
+        tcp_fastopen: read_sysctl_key("net.ipv4.tcp_fastopen").unwrap_or_else(|| "unknown".into()),
         rmem_max: read_sysctl_key("net.core.rmem_max").unwrap_or_else(|| "unknown".into()),
         wmem_max: read_sysctl_key("net.core.wmem_max").unwrap_or_else(|| "unknown".into()),
         persistent_conf_exists: Path::new(PERSISTENT_SYSCTL_PATH).exists(),
@@ -296,21 +291,21 @@ pub async fn apply_preset_with_paths(
     }
 
     let mut wifi_power_save_disabled = false;
-    if spec.disable_wifi_power_save {
-        if let Some(iface) = wifi_iface.filter(|s| !s.trim().is_empty()) {
-            match privilege
-                .execute("iw", &["dev", iface, "set", "power_save", "off"])
-                .await
-            {
-                Ok(_) => {
-                    wifi_power_save_disabled = true;
-                }
-                Err(e @ (PrivilegeError::AuthRequired | PrivilegeError::AuthFailed(_))) => {
-                    return Err(anyhow::Error::new(e));
-                }
-                Err(e) => {
-                    warnings.push(format!("iw power_save off skipped on {iface}: {e}"));
-                }
+    if spec.disable_wifi_power_save
+        && let Some(iface) = wifi_iface.filter(|s| !s.trim().is_empty())
+    {
+        match privilege
+            .execute("iw", &["dev", iface, "set", "power_save", "off"])
+            .await
+        {
+            Ok(_) => {
+                wifi_power_save_disabled = true;
+            }
+            Err(e @ (PrivilegeError::AuthRequired | PrivilegeError::AuthFailed(_))) => {
+                return Err(anyhow::Error::new(e));
+            }
+            Err(e) => {
+                warnings.push(format!("iw power_save off skipped on {iface}: {e}"));
             }
         }
     }
@@ -404,7 +399,9 @@ mod tests {
 
             let fail_cake = self.fail_cake
                 && program == "sysctl"
-                && owned_args.iter().any(|a| a == "net.core.default_qdisc=cake");
+                && owned_args
+                    .iter()
+                    .any(|a| a == "net.core.default_qdisc=cake");
             Box::pin(async move {
                 if fail_cake {
                     Err(PrivilegeError::CommandFailed {
@@ -460,14 +457,13 @@ mod tests {
         assert!(!report.persistent_written);
         assert_eq!(report.applied_sysctl.len(), 7);
 
-        let calls = runner.calls.lock().unwrap();
-        assert_eq!(
-            calls.iter().filter(|(prog, _)| prog == "sysctl").count(),
-            1
-        );
-        assert!(calls.iter().any(|(prog, args)| {
-            prog == "iw" && args == &["dev", "wlan0", "set", "power_save", "off"]
-        }));
+        {
+            let calls = runner.calls.lock().unwrap();
+            assert_eq!(calls.iter().filter(|(prog, _)| prog == "sysctl").count(), 1);
+            assert!(calls.iter().any(|(prog, args)| {
+                prog == "iw" && args == &["dev", "wlan0", "set", "power_save", "off"]
+            }));
+        }
         assert_eq!(snapshots.lock().await.entries().len(), 1);
     }
 
@@ -510,9 +506,10 @@ mod tests {
                 .any(|(k, v)| k == "net.core.default_qdisc" && v == "fq_codel")
         );
 
-        let calls = runner.calls.lock().unwrap();
-        assert!(calls.iter().any(|(prog, _)| prog == "sh"));
-        drop(calls);
+        {
+            let calls = runner.calls.lock().unwrap();
+            assert!(calls.iter().any(|(prog, _)| prog == "sh"));
+        }
 
         let applier = SystemSnapshotApplier::new(Arc::clone(&pm));
         let undone = snapshots.lock().await.undo(&applier).await.unwrap();

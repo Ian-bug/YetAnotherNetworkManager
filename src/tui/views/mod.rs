@@ -602,7 +602,10 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ),
         InputMode::Normal => {
             if let Some(status) = &app.status_message {
-                (format!("{} | {}", status, tr("footer.hints")), theme.warning)
+                (
+                    format!("{} | {}", status, tr("footer.hints")),
+                    theme.warning,
+                )
             } else {
                 (tr("footer.hints"), theme.muted)
             }
@@ -620,13 +623,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(p, area);
 }
 
-fn draw_qr_modal(
-    frame: &mut Frame<'_>,
-    app: &App,
-    title: &str,
-    lines: &[String],
-    subtitle: &str,
-) {
+fn draw_qr_modal(frame: &mut Frame<'_>, app: &App, title: &str, lines: &[String], subtitle: &str) {
     let theme = app.current_theme();
     let qr_width = lines
         .first()
@@ -669,12 +666,7 @@ fn draw_qr_modal(
     frame.render_widget(p, area);
 }
 
-fn draw_password_modal(
-    frame: &mut Frame<'_>,
-    app: &App,
-    ssid: &str,
-    buffer: &Zeroizing<String>,
-) {
+fn draw_password_modal(frame: &mut Frame<'_>, app: &App, ssid: &str, buffer: &Zeroizing<String>) {
     let theme = app.current_theme();
     let area = centered_rect(58, 5, frame.area());
     frame.render_widget(Clear, area);

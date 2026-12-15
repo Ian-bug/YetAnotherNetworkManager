@@ -267,12 +267,12 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
                 let lines: Vec<String> = list
                     .into_iter()
                     .map(|p| {
-                        let preset = p
-                            .optimizer_preset
-                            .map(|o| o.id())
-                            .unwrap_or("-");
+                        let preset = p.optimizer_preset.map(|o| o.id()).unwrap_or("-");
                         let ssid = p.ssid.as_deref().unwrap_or("-");
-                        format!("{:<24} type={:<16} ssid={:<20} preset={preset}", p.name, p.connection_type, ssid)
+                        format!(
+                            "{:<24} type={:<16} ssid={:<20} preset={preset}",
+                            p.name, p.connection_type, ssid
+                        )
                     })
                     .collect();
                 Ok(lines.join("\n"))
@@ -421,14 +421,15 @@ pub async fn execute(cmd: CliCommand, global_ascii: bool, ctx: &CliContext) -> R
         CliCommand::Status { json } => {
             let (connected_wifi, portal_url) = if let Some(b) = &ctx.backend {
                 let aps = b.scan_wifi().await.unwrap_or_default();
-                let conn = aps.into_iter().find(|a| a.connected).map(|a| {
-                    ConnectedWifiSummary {
+                let conn = aps
+                    .into_iter()
+                    .find(|a| a.connected)
+                    .map(|a| ConnectedWifiSummary {
                         ssid: a.ssid,
                         bssid: a.bssid,
                         dbm: a.dbm,
                         security: a.security,
-                    }
-                });
+                    });
                 let portal = b.check_portal().await.ok().flatten();
                 (conn, portal)
             } else {
@@ -517,10 +518,9 @@ pub(crate) mod test_helpers {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        TempDirGuard(std::env::temp_dir().join(format!(
-            "yanm-cli-{label}-{}-{nanos}",
-            std::process::id()
-        )))
+        TempDirGuard(
+            std::env::temp_dir().join(format!("yanm-cli-{label}-{}-{nanos}", std::process::id())),
+        )
     }
 
     pub struct MockBackend {

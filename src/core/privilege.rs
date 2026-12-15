@@ -40,7 +40,11 @@ impl fmt::Display for PrivilegeError {
                 }
             }
             Self::CommandFailed { code, stderr } => {
-                write!(f, "privileged command failed (exit {code}): {}", stderr.trim())
+                write!(
+                    f,
+                    "privileged command failed (exit {code}): {}",
+                    stderr.trim()
+                )
             }
             Self::Io(msg) => write!(f, "privilege I/O error: {msg}"),
         }
@@ -50,10 +54,9 @@ impl fmt::Display for PrivilegeError {
 impl std::error::Error for PrivilegeError {}
 
 pub fn is_polkit_desktop_available() -> bool {
-    let ssh = std::env::var_os("SSH_CONNECTION").is_some()
-        || std::env::var_os("SSH_TTY").is_some();
-    let gui = std::env::var_os("DISPLAY").is_some()
-        || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let ssh = std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+    let gui =
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     !ssh && gui && Path::new("/usr/bin/pkexec").exists()
 }
 
@@ -290,10 +293,10 @@ impl PrivilegeManager {
             handle.spawn(async move {
                 tokio::time::sleep(ttl).await;
                 let mut guard = cache_ref.lock().unwrap();
-                if let Some(entry) = &guard.secret {
-                    if entry.generation == generation {
-                        guard.secret.take();
-                    }
+                if let Some(entry) = &guard.secret
+                    && entry.generation == generation
+                {
+                    guard.secret.take();
                 }
             });
         }
@@ -332,7 +335,10 @@ impl PrivilegeManager {
         None
     }
 
-    pub async fn verify_and_cache(&self, password: Zeroizing<String>) -> Result<(), PrivilegeError> {
+    pub async fn verify_and_cache(
+        &self,
+        password: Zeroizing<String>,
+    ) -> Result<(), PrivilegeError> {
         if self.runner.is_root() {
             return Ok(());
         }
@@ -382,7 +388,8 @@ impl PrivilegeManager {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_path = std::env::temp_dir().join(format!("yanm-{}-{nonce}.tmp", std::process::id()));
+        let tmp_path =
+            std::env::temp_dir().join(format!("yanm-{}-{nonce}.tmp", std::process::id()));
         let tmp_str = tmp_path
             .to_str()
             .ok_or_else(|| PrivilegeError::Io("non-UTF-8 temp path".into()))?
@@ -524,7 +531,10 @@ mod tests {
             .unwrap();
         assert!(pm.has_valid_cache());
 
-        let out = pm.execute("sysctl", &["-n", "net.ipv4.ip_forward"]).await.unwrap();
+        let out = pm
+            .execute("sysctl", &["-n", "net.ipv4.ip_forward"])
+            .await
+            .unwrap();
         assert_eq!(out.stdout, "sudo:sysctl");
         assert_eq!(runner.sudo_calls.load(Ordering::SeqCst), 3);
     }
