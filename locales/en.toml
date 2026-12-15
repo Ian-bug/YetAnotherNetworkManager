@@ -1,0 +1,38 @@
+_version = 2
+
+[app]
+title = "yanm — Yet Another Network Manager"
+tab_connections = "Connections"
+tab_optimizer = "Optimizer (TCP/Sysctl)"
+tab_diagnostics = "Diagnostics (Ping/Bufferbloat)"
+tab_history = "History (Snapshots)"
+
+[footer]
+hints = "Enter:Connect/Disconnect  s:Scan  /:Filter  q:QR  t:Theme  L:Lang  ?:Help  Q/Esc:Quit"
+filter_prompt = "Filter SSID: "
+password_prompt = "Password for %{ssid} (Enter=Connect, Esc=Cancel): "
+
+[conn]
+ssid = "SSID"
+security = "Security"
+signal = "Signal (dBm)"
+status = "Status"
+connected = "Connected"
+disconnected = "Idle"
+hidden_ssid = "<Hidden SSID>"
+scanning = "Scanning Wi-Fi..."
+no_networks = "No Wi-Fi networks found (press 's' to rescan)"
+portal_detected = "Captive Portal detected! Authenticate at: %{url}"
+
+[qr]
+title = "Wi-Fi QR Code"
+close_hint = "Press Esc / q / Enter to close"
+
+[help]
+title = "Keyboard Shortcuts (Dual-Mode)"
+body = "Up/Down or j/k: Move | gg/G: Top/Bottom | /: Fuzzy SSID Filter | Enter: Connect/Disconnect | s: Scan Wi-Fi | q: Show Wi-Fi QR | t: Cycle Theme | L: Switch Language | ?: Toggle Help | Q/Ctrl+C: Quit"
+
+[placeholder]
+phase2 = "Snapshot Undo/Redo & Safe Revert arrives in Phase 2."
+phase3_opt = "Congestion Control (BBR), qdisc (fq_codel/cake) & CachyOS presets arrive in Phase 3."
+phase3_diag = "3-Hop Latency (Gateway/WAN/DNS) & Bufferbloat test arrive in Phase 3."

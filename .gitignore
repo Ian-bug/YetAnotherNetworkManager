@@ -1,0 +1,11 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+99-yanm.conf
+config/
+secrets/
+*.pem
+*.key

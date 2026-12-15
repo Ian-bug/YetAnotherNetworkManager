@@ -1,0 +1,38 @@
+_version = 2
+
+[app]
+title = "yanm — ネットワーク管理・最適化ツール (Network Manager)"
+tab_connections = "接続管理 (Connections)"
+tab_optimizer = "最適化 (Optimizer / BBR)"
+tab_diagnostics = "通信診断 (Diagnostics)"
+tab_history = "履歴 (Snapshots)"
+
+[footer]
+hints = "Enter:接続/切断  s:スキャン  /:検索  q:QR  t:テーマ  L:言語  ?:ヘルプ  Q/Esc:終了"
+filter_prompt = "SSID 検索: "
+password_prompt = "%{ssid} のパスワード (Enter=接続, Esc=キャンセル): "
+
+[conn]
+ssid = "ネットワーク名 (SSID)"
+security = "セキュリティ (Security)"
+signal = "信号強度 (dBm)"
+status = "状態 (Status)"
+connected = "接続済み (Connected)"
+disconnected = "待機中"
+hidden_ssid = "<ステルス SSID (Hidden)>"
+scanning = "Wi-Fi スキャン中..."
+no_networks = "Wi-Fi が見つかりません ('s' で再スキャン)"
+portal_detected = "キャプティブポータル (Captive Portal) を検出: %{url}"
+
+[qr]
+title = "Wi-Fi QRコード (QR Code)"
+close_hint = "Esc / q / Enter で閉じる"
+
+[help]
+title = "ショートカット一覧 (Dual-Mode)"
+body = "↑/↓ または j/k: 移動 | gg/G: 先頭/末尾 | /: SSID フィルタ | Enter: 接続/切断 | s: Wi-Fi スキャン | q: QRコード | t: テーマ切替 | L: 言語切替 | ?: ヘルプ | Q/Ctrl+C: 終了"
+
+[placeholder]
+phase2 = "差分スナップショット (Snapshot Undo/Redo) と 15秒自動ロールバックは Phase 2 で実装されます。"
+phase3_opt = "輻輳制御 (BBR)、キュー規律 (fq_codel/cake)、CachyOS プリセットは Phase 3 で実装されます。"
+phase3_diag = "3ホップ遅延測定 (Gateway/WAN/DNS) と Bufferbloat テストは Phase 3 で実装されます。"

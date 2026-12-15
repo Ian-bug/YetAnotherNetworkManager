@@ -1,0 +1,38 @@
+_version = 2
+
+[app]
+title = "yanm — 网络管理与优化工具 (Network Manager)"
+tab_connections = "连接管理 (Connections)"
+tab_optimizer = "网络优化 (Optimizer / BBR)"
+tab_diagnostics = "延迟诊断 (Diagnostics)"
+tab_history = "快照记录 (Snapshots)"
+
+[footer]
+hints = "Enter:连接/断开  s:扫描  /:搜索  q:二维码  t:主题  L:语言  ?:帮助  Q/Esc:退出"
+filter_prompt = "筛选 SSID: "
+password_prompt = "输入 %{ssid} 密码 (Enter=连接, Esc=取消): "
+
+[conn]
+ssid = "网络名称 (SSID)"
+security = "安全性 (Security)"
+signal = "信号强度 (dBm)"
+status = "状态 (Status)"
+connected = "已连接 (Connected)"
+disconnected = "空闲"
+hidden_ssid = "<隐藏网络 (Hidden SSID)>"
+scanning = "正在扫描 Wi-Fi..."
+no_networks = "未找到 Wi-Fi 网络（按 's' 重新扫描）"
+portal_detected = "检测到认证门户 (Captive Portal)！请访问: %{url}"
+
+[qr]
+title = "Wi-Fi 二维码 (QR Code)"
+close_hint = "按 Esc / q / Enter 关闭"
+
+[help]
+title = "快捷键说明 (双模式 Dual-Mode)"
+body = "↑/↓ 或 j/k: 移动 | gg/G: 首/尾 | /: 模糊筛选 SSID | Enter: 连接/断开 | s: 扫描 Wi-Fi | q: 显示二维码 | t: 切换主题 | L: 切换语言 | ?: 帮助 | Q/Ctrl+C: 退出"
+
+[placeholder]
+phase2 = "差异快照撤销 (Snapshot Undo/Redo) 与 15 秒安全回滚将在 Phase 2 实现。"
+phase3_opt = "拥塞控制 (BBR)、队列调度 (fq_codel/cake) 与 CachyOS 预设将在 Phase 3 实现。"
+phase3_diag = "三跳延迟探测 (Gateway/WAN/DNS) 与缓冲膨胀测试 (Bufferbloat) 将在 Phase 3 实现。"
