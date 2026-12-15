@@ -94,7 +94,7 @@ Runs a stdio JSON-RPC 2.0 MCP server returning structured English JSON regardles
 {
   "mcpServers": {
     "yanm": {
-      "command": "/home/md/.local/bin/yanm",
+      "command": "/home/<user>/.local/bin/yanm",
       "args": ["--mcp"]
     }
   }
