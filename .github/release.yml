@@ -1,0 +1,21 @@
+changelog:
+  categories:
+    - title: What's New
+      labels:
+        - feat
+        - enhancement
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Performance
+      labels:
+        - perf
+    - title: Packaging & Documentation
+      labels:
+        - docs
+        - ci
+        - packaging
+    - title: Other Changes
+      labels:
+        - "*"
