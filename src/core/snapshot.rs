@@ -92,15 +92,21 @@ impl SystemSnapshotApplier {
     }
 
     async fn apply_direction(&self, diff: &StateDiff, forward: bool) -> Result<()> {
+        let mut kv_args: Vec<String> = Vec::new();
         for sc in &diff.sysctl {
             let target = if forward { &sc.after } else { &sc.before };
             if let Some(val) = target {
-                let arg = format!("{}={val}", sc.key);
-                self.privilege
-                    .execute("sysctl", &["-w", &arg])
-                    .await
-                    .map_err(anyhow::Error::new)?;
+                kv_args.push(format!("{}={val}", sc.key));
             }
+        }
+        if !kv_args.is_empty() {
+            let mut arg_refs: Vec<&str> = Vec::with_capacity(kv_args.len() + 1);
+            arg_refs.push("-w");
+            arg_refs.extend(kv_args.iter().map(String::as_str));
+            self.privilege
+                .execute("sysctl", &arg_refs)
+                .await
+                .map_err(anyhow::Error::new)?;
         }
 
         for f in &diff.files {

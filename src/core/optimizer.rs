@@ -220,51 +220,79 @@ pub async fn apply_preset_with_paths(
     let mut applied_sysctl = Vec::new();
     let mut warnings = Vec::new();
 
-    for param in &spec.sysctl {
-        let before = read_sysctl_key(param.key);
-        let arg = format!("{}={}", param.key, param.value);
-        match privilege.execute("sysctl", &["-w", &arg]).await {
-            Ok(_) => {
-                applied_sysctl.push((param.key.to_string(), param.value.to_string()));
-                sysctl_diffs.push(SysctlDiff {
-                    key: param.key.to_string(),
-                    before,
-                    after: Some(param.value.to_string()),
-                });
+    let mut targets: Vec<(String, Option<String>, String)> = spec
+        .sysctl
+        .iter()
+        .map(|p| {
+            (
+                p.key.to_string(),
+                read_sysctl_key(p.key),
+                p.value.to_string(),
+            )
+        })
+        .collect();
+
+    if !targets.is_empty() {
+        let exec_batch = |items: &[(String, Option<String>, String)]| {
+            let mut kv_args: Vec<String> = Vec::with_capacity(items.len());
+            for (k, _, v) in items {
+                kv_args.push(format!("{k}={v}"));
             }
+            kv_args
+        };
+
+        let kv_args = exec_batch(&targets);
+        let mut arg_refs: Vec<&str> = Vec::with_capacity(kv_args.len() + 1);
+        arg_refs.push("-w");
+        arg_refs.extend(kv_args.iter().map(String::as_str));
+
+        match privilege.execute("sysctl", &arg_refs).await {
+            Ok(_) => {}
             Err(e @ (PrivilegeError::AuthRequired | PrivilegeError::AuthFailed(_))) => {
                 return Err(anyhow::Error::new(e));
             }
             Err(PrivilegeError::CommandFailed { stderr, .. })
-                if param.key == "net.core.default_qdisc" && param.value == "cake" =>
+                if targets
+                    .iter()
+                    .any(|(k, _, v)| k == "net.core.default_qdisc" && v == "cake") =>
             {
                 // Fallback to fq_codel when sch_cake module is unavailable on the kernel
-                let fallback_arg = "net.core.default_qdisc=fq_codel";
-                match privilege.execute("sysctl", &["-w", fallback_arg]).await {
-                    Ok(_) => {
-                        warnings.push(format!(
-                            "cake qdisc unavailable ({}), fell back to fq_codel",
-                            stderr.trim()
-                        ));
-                        applied_sysctl.push((param.key.to_string(), "fq_codel".to_string()));
-                        sysctl_diffs.push(SysctlDiff {
-                            key: param.key.to_string(),
-                            before,
-                            after: Some("fq_codel".to_string()),
-                        });
-                    }
-                    Err(e @ (PrivilegeError::AuthRequired | PrivilegeError::AuthFailed(_))) => {
-                        return Err(anyhow::Error::new(e));
-                    }
-                    Err(e2) => {
-                        return Err(anyhow!("failed setting {}: {e2}", param.key));
+                for (k, _, v) in &mut targets {
+                    if k == "net.core.default_qdisc" && v == "cake" {
+                        *v = "fq_codel".to_string();
                     }
                 }
+                warnings.push(format!(
+                    "cake qdisc unavailable ({}), fell back to fq_codel",
+                    stderr.trim()
+                ));
+                let retry_kv = exec_batch(&targets);
+                let mut retry_refs: Vec<&str> = Vec::with_capacity(retry_kv.len() + 1);
+                retry_refs.push("-w");
+                retry_refs.extend(retry_kv.iter().map(String::as_str));
+                privilege
+                    .execute("sysctl", &retry_refs)
+                    .await
+                    .map_err(|e| match e {
+                        PrivilegeError::AuthRequired | PrivilegeError::AuthFailed(_) => {
+                            anyhow::Error::new(e)
+                        }
+                        other => anyhow!("failed applying sysctl batch: {other}"),
+                    })?;
             }
             Err(e) => {
-                return Err(anyhow!("failed setting {}: {e}", param.key));
+                return Err(anyhow!("failed applying sysctl batch: {e}"));
             }
         }
+    }
+
+    for (key, before, value) in targets {
+        applied_sysctl.push((key.clone(), value.clone()));
+        sysctl_diffs.push(SysctlDiff {
+            key,
+            before,
+            after: Some(value),
+        });
     }
 
     let mut wifi_power_save_disabled = false;
@@ -433,6 +461,10 @@ mod tests {
         assert_eq!(report.applied_sysctl.len(), 7);
 
         let calls = runner.calls.lock().unwrap();
+        assert_eq!(
+            calls.iter().filter(|(prog, _)| prog == "sysctl").count(),
+            1
+        );
         assert!(calls.iter().any(|(prog, args)| {
             prog == "iw" && args == &["dev", "wlan0", "set", "power_save", "off"]
         }));
