@@ -1,5 +1,3 @@
-_version = 2
-
 [app]
 title = "yanm — Yet Another Network Manager"
 tab_connections = "Connections"
@@ -8,7 +6,7 @@ tab_diagnostics = "Diagnostics (Ping/Bufferbloat)"
 tab_history = "History (Snapshots)"
 
 [footer]
-hints = "Enter:Connect/Disconnect  s:Scan  /:Filter  q:QR  t:Theme  L:Lang  ?:Help  Q/Esc:Quit"
+hints = "Enter:Connect/Disconnect  s:Scan  /:Filter  q:QR  u:Undo  r:Redo  t:Theme  L:Lang  ?:Help  Q/Esc:Quit"
 filter_prompt = "Filter SSID: "
 password_prompt = "Password for %{ssid} (Enter=Connect, Esc=Cancel): "
 
@@ -30,7 +28,34 @@ close_hint = "Press Esc / q / Enter to close"
 
 [help]
 title = "Keyboard Shortcuts (Dual-Mode)"
-body = "Up/Down or j/k: Move | gg/G: Top/Bottom | /: Fuzzy SSID Filter | Enter: Connect/Disconnect | s: Scan Wi-Fi | q: Show Wi-Fi QR | t: Cycle Theme | L: Switch Language | ?: Toggle Help | Q/Ctrl+C: Quit"
+body = "Up/Down or j/k: Move | gg/G: Top/Bottom | /: Fuzzy SSID Filter | Enter: Connect/Disconnect | s: Scan Wi-Fi | q: Show Wi-Fi QR | u/r: Undo/Redo Snapshot | t: Cycle Theme | L: Switch Language | ?: Toggle Help | Q/Ctrl+C: Quit"
+
+[sudo]
+title = "Administrator Privilege (sudo)"
+prompt = "Enter sudo password (cached 5m in Zeroizing RAM, Enter=Submit, Esc=Cancel): "
+auth_failed = "Authentication failed. Try again."
+cached = "sudo: cached"
+locked = "sudo: locked"
+
+[history]
+empty = "No snapshots recorded yet. Network or sysctl mutations appear here."
+id = "#"
+time = "Time"
+action = "Action"
+risk = "Risk"
+changes = "Changes"
+hints = "u:Undo  r:Redo"
+undo_done = "Undid snapshot #%{id}: %{desc}"
+redo_done = "Redid snapshot #%{id}: %{desc}"
+nothing_undo = "Nothing to undo"
+nothing_redo = "Nothing to redo"
+
+[revert]
+title = "Safe Revert Protection"
+prompt = "High-risk change applied: %{desc}"
+countdown = "Auto-reverting in %{secs}s unless confirmed — [y/Enter] Keep  [n/Esc] Revert Now"
+confirmed = "Change confirmed and kept."
+reverted = "Auto-reverted to previous snapshot!"
 
 [placeholder]
 phase2 = "Snapshot Undo/Redo & Safe Revert arrives in Phase 2."

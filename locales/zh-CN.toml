@@ -1,5 +1,3 @@
-_version = 2
-
 [app]
 title = "yanm — 网络管理与优化工具 (Network Manager)"
 tab_connections = "连接管理 (Connections)"
@@ -8,7 +6,7 @@ tab_diagnostics = "延迟诊断 (Diagnostics)"
 tab_history = "快照记录 (Snapshots)"
 
 [footer]
-hints = "Enter:连接/断开  s:扫描  /:搜索  q:二维码  t:主题  L:语言  ?:帮助  Q/Esc:退出"
+hints = "Enter:连接/断开  s:扫描  /:搜索  q:二维码  u:撤销  r:重做  t:主题  L:语言  ?:帮助  Q/Esc:退出"
 filter_prompt = "筛选 SSID: "
 password_prompt = "输入 %{ssid} 密码 (Enter=连接, Esc=取消): "
 
@@ -30,7 +28,34 @@ close_hint = "按 Esc / q / Enter 关闭"
 
 [help]
 title = "快捷键说明 (双模式 Dual-Mode)"
-body = "↑/↓ 或 j/k: 移动 | gg/G: 首/尾 | /: 模糊筛选 SSID | Enter: 连接/断开 | s: 扫描 Wi-Fi | q: 显示二维码 | t: 切换主题 | L: 切换语言 | ?: 帮助 | Q/Ctrl+C: 退出"
+body = "↑/↓ 或 j/k: 移动 | gg/G: 首/尾 | /: 模糊筛选 SSID | Enter: 连接/断开 | s: 扫描 Wi-Fi | q: 显示二维码 | u/r: 撤销/重做快照 (Undo/Redo) | t: 切换主题 | L: 切换语言 | ?: 帮助 | Q/Ctrl+C: 退出"
+
+[sudo]
+title = "管理员权限验证 (sudo)"
+prompt = "输入 sudo 密码（Zeroizing 内存缓存 5 分钟，Enter=提交, Esc=取消）: "
+auth_failed = "验证失败，请重试。"
+cached = "sudo: 已授权"
+locked = "sudo: 未授权"
+
+[history]
+empty = "暂无差异快照 (Snapshot)。网络或 sysctl 变更将记录于此。"
+id = "#"
+time = "时间 (Time)"
+action = "变更操作 (Action)"
+risk = "风险 (Risk)"
+changes = "差异 (Diff)"
+hints = "u:撤销(Undo)  r:重做(Redo)"
+undo_done = "已撤销快照 #%{id}: %{desc}"
+redo_done = "已重做快照 #%{id}: %{desc}"
+nothing_undo = "无可撤销的快照"
+nothing_redo = "无可重做的快照"
+
+[revert]
+title = "安全回滚保护 (Safe Revert)"
+prompt = "已应用高风险变更: %{desc}"
+countdown = "将在 %{secs} 秒后自动回滚 (Auto-Revert) — [y/Enter] 确认保留  [n/Esc] 立即回滚"
+confirmed = "已确认保留变更。"
+reverted = "未确认，已自动回滚至上一状态！"
 
 [placeholder]
 phase2 = "差异快照撤销 (Snapshot Undo/Redo) 与 15 秒安全回滚将在 Phase 2 实现。"

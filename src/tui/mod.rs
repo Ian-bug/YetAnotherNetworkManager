@@ -133,6 +133,9 @@ pub fn fit_display_width(text: &str, target_cols: usize) -> String {
 }
 
 #[cfg(test)]
+pub(crate) static LOCALE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -145,5 +148,31 @@ mod tests {
         assert_eq!(UnicodeWidthStr::width(en.as_str()), 14);
         assert_eq!(UnicodeWidthStr::width(cjk.as_str()), 14);
         assert_eq!(UnicodeWidthStr::width(long_cjk.as_str()), 14);
+    }
+
+    #[test]
+    fn all_embedded_locales_resolve_keys() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap();
+        let prev = rust_i18n::locale().to_string();
+        for loc in SUPPORTED_LOCALES {
+            rust_i18n::set_locale(loc);
+            assert_ne!(tr("app.title"), "app.title", "missing app.title for {loc}");
+            assert_ne!(
+                tr("conn.connected"),
+                "conn.connected",
+                "missing conn.connected for {loc}"
+            );
+            assert_ne!(
+                tr("sudo.title"),
+                "sudo.title",
+                "missing sudo.title for {loc}"
+            );
+            assert_ne!(
+                tr("revert.title"),
+                "revert.title",
+                "missing revert.title for {loc}"
+            );
+        }
+        rust_i18n::set_locale(&prev);
     }
 }

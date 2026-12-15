@@ -1,5 +1,3 @@
-_version = 2
-
 [app]
 title = "yanm — ネットワーク管理・最適化ツール (Network Manager)"
 tab_connections = "接続管理 (Connections)"
@@ -8,7 +6,7 @@ tab_diagnostics = "通信診断 (Diagnostics)"
 tab_history = "履歴 (Snapshots)"
 
 [footer]
-hints = "Enter:接続/切断  s:スキャン  /:検索  q:QR  t:テーマ  L:言語  ?:ヘルプ  Q/Esc:終了"
+hints = "Enter:接続/切断  s:スキャン  /:検索  q:QR  u:元に戻す  r:やり直す  t:テーマ  L:言語  ?:ヘルプ  Q/Esc:終了"
 filter_prompt = "SSID 検索: "
 password_prompt = "%{ssid} のパスワード (Enter=接続, Esc=キャンセル): "
 
@@ -30,7 +28,34 @@ close_hint = "Esc / q / Enter で閉じる"
 
 [help]
 title = "ショートカット一覧 (Dual-Mode)"
-body = "↑/↓ または j/k: 移動 | gg/G: 先頭/末尾 | /: SSID フィルタ | Enter: 接続/切断 | s: Wi-Fi スキャン | q: QRコード | t: テーマ切替 | L: 言語切替 | ?: ヘルプ | Q/Ctrl+C: 終了"
+body = "↑/↓ または j/k: 移動 | gg/G: 先頭/末尾 | /: SSID フィルタ | Enter: 接続/切断 | s: Wi-Fi スキャン | q: QRコード | u/r: Undo/Redo スナップショット | t: テーマ切替 | L: 言語切替 | ?: ヘルプ | Q/Ctrl+C: 終了"
+
+[sudo]
+title = "管理者権限認証 (sudo)"
+prompt = "sudo パスワード入力 (Zeroizing メモリに5分キャッシュ, Enter=確定, Esc=取消): "
+auth_failed = "認証に失敗しました。再試行してください。"
+cached = "sudo: 認証済"
+locked = "sudo: 未認証"
+
+[history]
+empty = "スナップショットはまだありません。ネットワークや sysctl の変更が記録されます。"
+id = "#"
+time = "時刻 (Time)"
+action = "変更内容 (Action)"
+risk = "リスク (Risk)"
+changes = "差分 (Diff)"
+hints = "u:Undo  r:Redo"
+undo_done = "スナップショット #%{id} を元に戻しました: %{desc}"
+redo_done = "スナップショット #%{id} をやり直しました: %{desc}"
+nothing_undo = "元に戻す項目がありません"
+nothing_redo = "やり直す項目がありません"
+
+[revert]
+title = "セーフリバート保護 (Safe Revert)"
+prompt = "高リスク変更を適用しました: %{desc}"
+countdown = "%{secs} 秒後に自動ロールバック (Auto-Revert) — [y/Enter] 確定  [n/Esc] 今すぐ戻す"
+confirmed = "変更を確定しました。"
+reverted = "未確認のため直前の状態へ自動ロールバックしました！"
 
 [placeholder]
 phase2 = "差分スナップショット (Snapshot Undo/Redo) と 15秒自動ロールバックは Phase 2 で実装されます。"
