@@ -40,6 +40,7 @@ jobs:
           strip target/release/yanm
           cp target/release/yanm "dist/${PKG}/yanm"
           cp README.md "dist/${PKG}/README.md"
+          cp LICENSE "dist/${PKG}/LICENSE"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS)
 
