@@ -52,14 +52,17 @@ install -Dm755 yanm ~/.local/bin/yanm
 
 ### Arch / CachyOS (AUR)
 
-AUR packaging files live in [`packaging/aur/`](packaging/aur/):
+AUR packaging files live in [`packaging/aur/`](packaging/aur/) (AUR publication is pending while `aur.archlinux.org` new account registration is temporarily closed — see [`TODO.md`](TODO.md)):
 
 ```bash
+# Fastest local install (prebuilt binary from GitHub Releases):
+cd packaging/aur/yanm-bin && makepkg -si
+
+# Or build from source via PKGBUILD:
+cd packaging/aur/yanm-git && makepkg -si
+
 # Once published to AUR:
 paru -S yanm-bin   # or: yay -S yanm-bin / paru -S yanm-git
-
-# Or build locally from this repository:
-cd packaging/aur/yanm-git && makepkg -si
 ```
 
 ### From Source
