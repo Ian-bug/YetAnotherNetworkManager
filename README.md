@@ -27,10 +27,11 @@ A single-binary Linux network manager, sysctl/qdisc optimizer, 3-hop & bufferblo
   - **CLI**: `yay`-style interactive TTY `sudo -S` prompt on `stderr` (keeps `--json` stdout clean).
   - **MCP (`--mcp`)**: Desktop polkit (`pkexec`) fallback when non-interactive, or run under `sudo`.
 - **3-Hop & Bufferbloat Diagnostics**: Live Gateway, WAN (`1.1.1.1`/`8.8.8.8`), and DNS latency bar plus on-demand 5-second loaded vs. idle Bufferbloat grading (`A+` to `F`).
-- **Dual-Mode TUI, Themes & i18n**:
+- **Keyboard & Full Mouse TUI, Rounded Borders, Themes & i18n**:
   - Persistent beginner footer hints + global Vim navigation (`j/k`, `gg/G`, `/` fuzzy filter, `?` help)
+  - Full mouse click & scroll support across tabs, header theme/language/hop badges, table rows, clickable footer & control-bar shortcut hints, right-click Wi-Fi QR, and modal fields/buttons
+  - Rounded Unicode box borders (`╭╮╰╯`) with automatic plain-border & ASCII glyph fallback (`--ascii` / raw TTYs)
   - Built-in Catppuccin Mocha, Kanagawa Dragon, pure black AMOLED, ANSI 16-color auto-detect, and `~/.config/yanm/themes/*.toml`
-  - Auto TTY/ASCII glyph fallback (`--ascii`)
   - Hot-switchable locales (`en`, `zh-TW`, `zh-CN`, `ja`) with `~/.config/yanm/locales/*.toml` overrides and `unicode-width` CJK column alignment
 
 ## Requirements
@@ -46,7 +47,7 @@ A single-binary Linux network manager, sysctl/qdisc optimizer, 3-hop & bufferblo
 Download the latest release archive from [GitHub Releases](https://github.com/Ian-bug/YetAnotherNetworkManager/releases):
 
 ```bash
-tar -xzf yanm-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf yanm-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 install -Dm755 yanm ~/.local/bin/yanm
 ```
 
@@ -100,6 +101,16 @@ yanm --ascii  # Force ASCII glyphs for raw TTYs
 | `t` / `L` | Cycle theme / Switch language (`en`, `zh-TW`, `zh-CN`, `ja`) |
 | `?` / `F1` | Toggle help overlay |
 | `Q` / `Esc` / `Ctrl+C` | Quit |
+
+**Mouse Controls:**
+
+| Mouse Action | Behavior |
+|---|---|
+| `Left Click` on Tabs / Header `Theme` / `Locale` / `GW WAN DNS` | Switch tabs, cycle theme/language, or jump to Diagnostics & probe |
+| `Left Click` on Footer / Optimizer / History / Hotspot / Modal hints | Trigger any displayed shortcut button directly (auto-switching tabs when needed) |
+| `Left Click` on Row | Select item; click highlighted row again (or double-click preset) to connect/disconnect, toggle/edit parameter, or apply preset |
+| `Right Click` on Wi-Fi Row / Modal | Open Wi-Fi QR code modal / dismiss open modal or exit parameter focus |
+| `Scroll Wheel` | Scroll lists, switch tabs when hovering header, or scroll hovered Optimizer pane / modal fields |
 
 ### Headless CLI
 

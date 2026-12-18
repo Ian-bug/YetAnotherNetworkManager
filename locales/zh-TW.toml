@@ -45,7 +45,7 @@ close_hint = "按 Esc / q / Enter 關閉"
 
 [help]
 title = "快捷鍵說明 (雙模式 Dual-Mode)"
-body = "↑/↓ 或 j/k: 移動 | gg/G: 首/尾 | /: 模糊篩選 SSID | Enter: 連線/中斷 | s: 掃描 Wi-Fi | H: 熱點/資訊 | X: 關閉熱點 | v: 顯示密碼 | q: QR Code | e: 編輯參數 | S: 儲存設定檔 | u/r: 復原/重做 | t: 主題 | L: 語言 | ?: 說明 | Q: 離開"
+body = "↑/↓ 或 j/k: 移動 | gg/G: 首/尾 | /: 模糊篩選 SSID | Enter: 連線/中斷 | s: 掃描 Wi-Fi | H: 熱點/資訊 | X: 關閉熱點 | v: 顯示密碼 | q: QR Code | e: 編輯參數 | S: 儲存設定檔 | u/r: 復原/重做 | t: 主題 | L: 語言 | ?: 說明 | Q: 離開 | 滑鼠 (Mouse): 點擊分頁、列表、頂欄狀態與底欄快捷鍵；右鍵開啟 QR；滾輪捲動"
 
 [sudo]
 title = "管理員權限驗證 (sudo)"

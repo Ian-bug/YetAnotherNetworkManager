@@ -45,7 +45,7 @@ close_hint = "Esc / q / Enter で閉じる"
 
 [help]
 title = "ショートカット一覧 (Dual-Mode)"
-body = "↑/↓ または j/k: 移動 | gg/G: 先頭/末尾 | /: SSID検索 | Enter: 接続/切断 | s: スキャン | H: AP開始/詳細 | X: AP停止 | v: パスワード表示 | q: QR | e: パラメータ編集 | S: プロファイル保存 | u/r: Undo/Redo | t: テーマ | L: 言語 | ?: ヘルプ | Q: 終了"
+body = "↑/↓ または j/k: 移動 | gg/G: 先頭/末尾 | /: SSID検索 | Enter: 接続/切断 | s: スキャン | H: AP開始/詳細 | X: AP停止 | v: パスワード表示 | q: QR | e: パラメータ編集 | S: プロファイル保存 | u/r: Undo/Redo | t: テーマ | L: 言語 | ?: ヘルプ | Q: 終了 | マウス (Mouse): タブ・行・上部バッジ・下部ヒントをクリック、右クリックで QR、ホイールで移動"
 
 [sudo]
 title = "管理者権限認証 (sudo)"

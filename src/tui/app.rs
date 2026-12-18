@@ -24,7 +24,10 @@ use crate::tui::keymap::{Action, KeyMapper};
 use crate::tui::theme::Theme;
 use crate::tui::{SUPPORTED_LOCALES, tr, views};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -35,7 +38,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 use zeroize::Zeroizing;
 
@@ -279,6 +282,8 @@ pub struct App {
     pub portal_url: Option<String>,
     pub status_message: Option<String>,
     pub should_quit: bool,
+    pub hit_map: StdMutex<views::HitMap>,
+    last_click: Option<(Instant, views::MouseTarget)>,
     last_disconnected_ap: Arc<StdMutex<Option<AccessPoint>>>,
     pending_priv_op: Option<PendingPrivOp>,
     key_mapper: KeyMapper,
@@ -390,6 +395,8 @@ impl App {
             portal_url: None,
             status_message: None,
             should_quit: false,
+            hit_map: StdMutex::new(views::HitMap::default()),
+            last_click: None,
             last_disconnected_ap,
             pending_priv_op: None,
             key_mapper: KeyMapper::default(),
@@ -1028,7 +1035,12 @@ impl App {
             return;
         }
 
-        match self.key_mapper.map_normal(key) {
+        let action = self.key_mapper.map_normal(key);
+        self.dispatch_action(action);
+    }
+
+    pub fn dispatch_action(&mut self, action: Action) {
+        match action {
             Action::Quit => self.should_quit = true,
             Action::MoveUp => match self.active_tab {
                 1 => {
@@ -1239,6 +1251,262 @@ impl App {
             }
             Action::Activate => self.activate_selected(),
             Action::None => {}
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        use views::MouseTarget;
+
+        let (hit_target, modal_rect, outside_closes, opt_left, opt_right, header_rect) = {
+            let map = self.hit_map.lock().unwrap();
+            (
+                map.hit_test(mouse.column, mouse.row),
+                map.modal_rect,
+                map.modal_outside_closes,
+                map.opt_left_pane,
+                map.opt_right_pane,
+                map.header_rect,
+            )
+        };
+
+        let in_rect = |r: ratatui::layout::Rect| {
+            mouse.column >= r.x
+                && mouse.column < r.right()
+                && mouse.row >= r.y
+                && mouse.row < r.bottom()
+        };
+
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let is_up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                if !matches!(self.modal, Modal::None) {
+                    if matches!(
+                        self.modal,
+                        Modal::Enterprise { .. }
+                            | Modal::Hotspot { .. }
+                            | Modal::AddSysctlParam { .. }
+                            | Modal::SaveProfile { .. }
+                            | Modal::HiddenWifi { .. }
+                    ) {
+                        let code = if is_up { KeyCode::Up } else { KeyCode::Down };
+                        self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+                    }
+                    return;
+                }
+                if header_rect.is_some_and(in_rect) {
+                    self.dispatch_action(if is_up {
+                        Action::PrevTab
+                    } else {
+                        Action::NextTab
+                    });
+                    return;
+                }
+                if self.active_tab == 1 {
+                    if opt_left.is_some_and(in_rect) {
+                        self.optimizer_focus_params = false;
+                    } else if opt_right.is_some_and(in_rect) {
+                        self.optimizer_focus_params = true;
+                    }
+                }
+                self.dispatch_action(if is_up {
+                    Action::MoveUp
+                } else {
+                    Action::MoveDown
+                });
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if !matches!(self.modal, Modal::None) {
+                    if outside_closes {
+                        self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                    }
+                    return;
+                }
+                if self.active_tab == 0
+                    && let Some(MouseTarget::ConnectionRow(idx)) = hit_target
+                {
+                    self.selected_index = idx;
+                    self.clamp_selection();
+                    self.open_qr_modal();
+                } else if self.active_tab == 1 && self.optimizer_focus_params {
+                    self.optimizer_focus_params = false;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let now = Instant::now();
+                let is_double_click = hit_target.is_some_and(|t| {
+                    self.last_click.is_some_and(|(prev_t, prev_target)| {
+                        prev_target == t && now.duration_since(prev_t) <= Duration::from_millis(450)
+                    })
+                });
+                self.last_click = hit_target.map(|t| (now, t));
+
+                if !matches!(self.modal, Modal::None) {
+                    match hit_target {
+                        Some(MouseTarget::ModalClose) => {
+                            self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                        }
+                        Some(MouseTarget::ModalSubmit) => {
+                            self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
+                        Some(MouseTarget::ModalKey('\t')) => {
+                            self.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+                        }
+                        Some(MouseTarget::ModalKey(ch)) => {
+                            self.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+                        }
+                        Some(MouseTarget::ModalFocusField(idx)) => {
+                            self.set_modal_focus(idx, false);
+                        }
+                        Some(MouseTarget::ModalToggleAndFocus(idx)) => {
+                            self.set_modal_focus(idx, true);
+                        }
+                        _ => {
+                            if outside_closes && modal_rect.is_some_and(|r| !in_rect(r)) {
+                                self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if self.input_mode == InputMode::Filter
+                    && !matches!(hit_target, Some(MouseTarget::FooterFilterInput))
+                {
+                    self.input_mode = InputMode::Normal;
+                }
+
+                let Some(target) = hit_target else {
+                    return;
+                };
+                match target {
+                    MouseTarget::Tab(i) => self.active_tab = i.min(3),
+                    MouseTarget::CycleTheme => self.dispatch_action(Action::CycleTheme),
+                    MouseTarget::CycleLocale => self.dispatch_action(Action::CycleLanguage),
+                    MouseTarget::HeaderHops => {
+                        self.active_tab = 2;
+                        self.trigger_diagnostics_probe();
+                    }
+                    MouseTarget::StartFilter => self.dispatch_action(Action::StartFilter),
+                    MouseTarget::HotspotBannerInfo => self.modal = Modal::HotspotInfo,
+                    MouseTarget::HotspotBannerStop => self.spawn_stop_hotspot(),
+                    MouseTarget::HotspotBannerTogglePass => {
+                        self.dispatch_action(Action::ToggleHotspotSecret);
+                    }
+                    MouseTarget::PortalBanner => self.open_qr_modal(),
+                    MouseTarget::EmptyConnectionsRescan => self.trigger_scan(),
+                    MouseTarget::ConnectionRow(idx) => {
+                        if self.selected_index == idx {
+                            self.activate_selected();
+                        } else {
+                            self.selected_index = idx;
+                            self.clamp_selection();
+                        }
+                    }
+                    MouseTarget::OptimizerLiveBar => {
+                        self.tuning_status = read_current_tuning_status();
+                    }
+                    MouseTarget::OptimizerFocusPresets => {
+                        self.optimizer_focus_params = false;
+                    }
+                    MouseTarget::OptimizerFocusParams => {
+                        self.optimizer_focus_params = true;
+                    }
+                    MouseTarget::OptimizerSourceRow(idx) => {
+                        let was_same =
+                            !self.optimizer_focus_params && self.optimizer_selected == idx;
+                        self.optimizer_focus_params = false;
+                        if self.optimizer_selected != idx {
+                            self.optimizer_selected = idx;
+                            self.load_selected_optimizer_source();
+                        } else if was_same && is_double_click {
+                            self.dispatch_action(Action::ApplyRuntime);
+                        }
+                    }
+                    MouseTarget::OptimizerParamRow(idx) => {
+                        let was_same =
+                            self.optimizer_focus_params && self.optimizer_param_selected == idx;
+                        self.optimizer_focus_params = true;
+                        self.optimizer_param_selected = idx.min(self.optimizer_draft.sysctl.len());
+                        if was_same {
+                            self.open_optimizer_param_editor();
+                        }
+                    }
+                    MouseTarget::OptimizerEdit => {
+                        self.active_tab = 1;
+                        self.optimizer_focus_params = true;
+                        self.open_optimizer_param_editor();
+                    }
+                    MouseTarget::OptimizerAction(act) | MouseTarget::FooterAction(act) => {
+                        if matches!(
+                            act,
+                            Action::EditOptimizer
+                                | Action::AddOptimizerParam
+                                | Action::ApplyRuntime
+                                | Action::ApplyPersistent
+                                | Action::SaveOptimizerProfile
+                        ) {
+                            self.active_tab = 1;
+                        }
+                        self.dispatch_action(act);
+                    }
+                    MouseTarget::DiagnosticsHops => self.trigger_diagnostics_probe(),
+                    MouseTarget::DiagnosticsBufferbloat => self.trigger_bufferbloat_test(),
+                    MouseTarget::HistoryRow(idx) => {
+                        self.history_selected = idx;
+                        self.clamp_selection();
+                    }
+                    MouseTarget::HistoryUndo => self.spawn_undo_redo(true),
+                    MouseTarget::HistoryRedo => self.spawn_undo_redo(false),
+                    MouseTarget::FooterFilterInput => self.input_mode = InputMode::Normal,
+                    MouseTarget::ModalClose
+                    | MouseTarget::ModalSubmit
+                    | MouseTarget::ModalFocusField(_)
+                    | MouseTarget::ModalToggleAndFocus(_)
+                    | MouseTarget::ModalKey(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_modal_focus(&mut self, idx: usize, toggle: bool) {
+        match &mut self.modal {
+            Modal::Enterprise {
+                eap, focus_field, ..
+            } => {
+                *focus_field = idx.min(2);
+                if toggle && *focus_field == 0 {
+                    *eap = match *eap {
+                        EapMethod::Peap => EapMethod::Ttls,
+                        EapMethod::Ttls => EapMethod::Peap,
+                    };
+                }
+            }
+            Modal::Hotspot {
+                share_wifi,
+                focus_field,
+                ..
+            } => {
+                *focus_field = idx.min(2);
+                if toggle && *focus_field == 2 {
+                    *share_wifi = !*share_wifi;
+                }
+            }
+            Modal::AddSysctlParam { focus_field, .. } | Modal::HiddenWifi { focus_field, .. } => {
+                *focus_field = idx.min(1);
+            }
+            Modal::SaveProfile {
+                mode, focus_field, ..
+            } => {
+                *focus_field = idx.min(1);
+                if toggle && *focus_field == 1 {
+                    *mode = match *mode {
+                        ApplyMode::Runtime => ApplyMode::Persistent,
+                        ApplyMode::Persistent => ApplyMode::Runtime,
+                    };
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2098,14 +2366,14 @@ struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
     }
 }
 
 pub async fn run_tui(backend: Option<Arc<dyn NetworkBackend>>, force_ascii: bool) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let _guard = TerminalGuard;
 
     let term_backend = CrosstermBackend::new(stdout);
@@ -2155,6 +2423,7 @@ pub async fn run_tui(backend: Option<Arc<dyn NetworkBackend>>, force_ascii: bool
             maybe_ev = ev_rx.recv() => {
                 match maybe_ev {
                     Some(Ok(Event::Key(key))) => app.handle_key(key),
+                    Some(Ok(Event::Mouse(mouse))) => app.handle_mouse(mouse),
                     Some(Ok(_)) => {}
                     Some(Err(_)) | None => break,
                 }
@@ -2766,5 +3035,170 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&prof_dir);
         rust_i18n::set_locale(&prev_loc);
+    }
+
+    fn find_text_pos(term: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            let mut line = String::new();
+            let mut col_map = Vec::new();
+            let mut x = 0u16;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                if !sym.is_empty() {
+                    let byte_idx = line.len();
+                    line.push_str(sym);
+                    col_map.push((byte_idx, x));
+                }
+                x = x.saturating_add(w);
+            }
+            if let Some(byte_pos) = line.find(needle) {
+                for (b, col) in col_map {
+                    if b >= byte_pos {
+                        return Some((col, y));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn mouse_click(button: MouseButton, col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn mouse_scroll(up: bool, col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: if up {
+                MouseEventKind::ScrollUp
+            } else {
+                MouseEventKind::ScrollDown
+            },
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn rounded_borders_render_unicode_and_fallback_ascii() {
+        let _lock = crate::tui::LOCALE_TEST_LOCK.lock().unwrap();
+        let prev = rust_i18n::locale().to_string();
+        rust_i18n::set_locale("en");
+
+        let mut app_unicode = App::new_in_memory(None, false, test_privilege());
+        app_unicode.icons = Icons::nerd();
+        let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        term.draw(|f| views::draw(f, &app_unicode)).unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(0, 0)].symbol(), "╭");
+        assert_eq!(buf[(99, 0)].symbol(), "╮");
+        assert_eq!(buf[(0, 2)].symbol(), "╰");
+        assert_eq!(buf[(99, 2)].symbol(), "╯");
+
+        let app_ascii = App::new_in_memory(None, true, test_privilege());
+        term.draw(|f| views::draw(f, &app_ascii)).unwrap();
+        assert_eq!(term.backend().buffer()[(0, 0)].symbol(), "┌");
+
+        rust_i18n::set_locale(&prev);
+    }
+
+    #[test]
+    fn mouse_navigation_clicks_and_scroll_bring_everywhere() {
+        let _lock = crate::tui::LOCALE_TEST_LOCK.lock().unwrap();
+        let prev = rust_i18n::locale().to_string();
+        rust_i18n::set_locale("en");
+
+        let mut app = App::new_in_memory(None, false, test_privilege());
+        app.networks = sample_aps();
+
+        let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        term.draw(|f| views::draw(f, &app)).unwrap();
+
+        // Click second connection row -> selects it; click again -> opens Password modal
+        let (rx, ry) = find_text_pos(&term, "辦公室網路").unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, rx, ry));
+        assert_eq!(app.selected_index, 1);
+        assert!(matches!(app.modal, Modal::None));
+
+        app.handle_mouse(mouse_click(MouseButton::Left, rx, ry));
+        assert!(matches!(app.modal, Modal::Password { .. }));
+
+        // Redraw modal, then click outside password modal -> closes modal
+        term.draw(|f| views::draw(f, &app)).unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, 1, 1));
+        assert!(matches!(app.modal, Modal::None));
+
+        // Right-click first connection row -> opens QR modal, redraw, click inside -> closes
+        term.draw(|f| views::draw(f, &app)).unwrap();
+        let (ax, ay) = find_text_pos(&term, "Alpha_5G").unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Right, ax, ay));
+        assert!(matches!(app.modal, Modal::Qr { .. }));
+        term.draw(|f| views::draw(f, &app)).unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, 60, 15));
+        assert!(matches!(app.modal, Modal::None));
+        term.draw(|f| views::draw(f, &app)).unwrap();
+
+        // Click Optimizer tab in header
+        let (ox, oy) = find_text_pos(&term, "Optimizer (TCP/Sysctl)").unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, ox, oy));
+        assert_eq!(app.active_tab, 1);
+        term.draw(|f| views::draw(f, &app)).unwrap();
+
+        // Click High-Throughput preset row
+        let (px, py) = find_text_pos(&term, "High-Throughput").unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, px, py));
+        assert_eq!(app.optimizer_selected, 1);
+        assert!(!app.optimizer_focus_params);
+
+        // Click a parameter row -> focuses params pane; click again -> toggles/edits
+        let (wx, wy) = find_text_pos(&term, "wifi.power_save").unwrap();
+        let before_ps = app.optimizer_draft.disable_wifi_power_save;
+        app.handle_mouse(mouse_click(MouseButton::Left, wx, wy));
+        assert!(app.optimizer_focus_params);
+        assert_eq!(app.optimizer_param_selected, 0);
+        app.handle_mouse(mouse_click(MouseButton::Left, wx, wy));
+        assert_eq!(app.optimizer_draft.disable_wifi_power_save, !before_ps);
+
+        // Scroll down on params pane -> moves param selection down
+        app.handle_mouse(mouse_scroll(false, wx, wy));
+        assert_eq!(app.optimizer_param_selected, 1);
+
+        // Click Diagnostics & History tabs
+        let (dx, dy) = find_text_pos(&term, "Diagnostics (Ping/Bufferbloat)").unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, dx, dy));
+        assert_eq!(app.active_tab, 2);
+
+        let (hx, hy) = find_text_pos(&term, "History (Snapshots)").unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, hx, hy));
+        assert_eq!(app.active_tab, 3);
+
+        // Click theme & locale in header
+        let theme_name = app.current_theme().name.clone();
+        let (tx, ty) = find_text_pos(&term, &theme_name).unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, tx, ty));
+        assert_eq!(app.theme_idx, 1);
+
+        term.draw(|f| views::draw(f, &app)).unwrap();
+        let (lx, ly) = find_text_pos(&term, "| en |").unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, lx + 2, ly));
+        assert_eq!(&*rust_i18n::locale(), "zh-TW");
+
+        // Click ?:Help in footer -> opens Help modal; redraw & click outside -> closes
+        term.draw(|f| views::draw(f, &app)).unwrap();
+        let (helpx, helpy) = find_text_pos(&term, "?:說明").unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, helpx, helpy));
+        assert!(matches!(app.modal, Modal::Help));
+        term.draw(|f| views::draw(f, &app)).unwrap();
+        app.handle_mouse(mouse_click(MouseButton::Left, 0, 0));
+        assert!(matches!(app.modal, Modal::None));
+
+        rust_i18n::set_locale(&prev);
     }
 }

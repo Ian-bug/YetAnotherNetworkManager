@@ -45,7 +45,7 @@ close_hint = "Press Esc / q / Enter to close"
 
 [help]
 title = "Keyboard Shortcuts (Dual-Mode)"
-body = "Up/Down or j/k: Move | gg/G: Top/Bottom | /: Fuzzy SSID Filter | Enter: Connect/Disconnect | s: Scan Wi-Fi | H: Hotspot | X: Stop Hotspot | v: Show AP Pass | q: Show Wi-Fi QR | e: Edit Optimizer | S: Save Profile | u/r: Undo/Redo | t: Theme | L: Lang | ?: Help | Q: Quit"
+body = "Up/Down or j/k: Move | gg/G: Top/Bottom | /: Fuzzy SSID Filter | Enter: Connect/Disconnect | s: Scan Wi-Fi | H: Hotspot | X: Stop Hotspot | v: Show AP Pass | q: Show Wi-Fi QR | e: Edit Optimizer | S: Save Profile | u/r: Undo/Redo | t: Theme | L: Lang | ?: Help | Q: Quit | Mouse: Click tabs, rows, header badges & footer hints; Right-click row for QR; Wheel to scroll"
 
 [sudo]
 title = "Administrator Privilege (sudo)"

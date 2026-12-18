@@ -5,16 +5,176 @@ use crate::core::optimizer::{
 };
 use crate::core::snapshot::{RiskLevel, SAFE_REVERT_SECS};
 use crate::tui::app::{App, InputMode, Modal, OptimizerSource};
+use crate::tui::keymap::Action;
 use crate::tui::{fit_display_width, tr};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap,
+    Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap,
 };
 use unicode_width::UnicodeWidthStr;
 use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseTarget {
+    // Header bar
+    Tab(usize),
+    CycleTheme,
+    CycleLocale,
+    HeaderHops,
+
+    // Connections tab (Tab 0)
+    StartFilter,
+    HotspotBannerInfo,
+    HotspotBannerStop,
+    HotspotBannerTogglePass,
+    PortalBanner,
+    ConnectionRow(usize),
+    EmptyConnectionsRescan,
+
+    // Optimizer tab (Tab 1)
+    OptimizerLiveBar,
+    OptimizerFocusPresets,
+    OptimizerFocusParams,
+    OptimizerSourceRow(usize),
+    OptimizerParamRow(usize),
+    OptimizerEdit,
+    OptimizerAction(Action),
+
+    // Diagnostics tab (Tab 2)
+    DiagnosticsHops,
+    DiagnosticsBufferbloat,
+
+    // History tab (Tab 3)
+    HistoryRow(usize),
+    HistoryUndo,
+    HistoryRedo,
+
+    // Footer bar
+    FooterFilterInput,
+    FooterAction(Action),
+
+    // Modals
+    ModalClose,
+    ModalSubmit,
+    ModalFocusField(usize),
+    ModalToggleAndFocus(usize),
+    ModalKey(char),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HitRegion {
+    pub rect: Rect,
+    pub target: MouseTarget,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct HitMap {
+    pub regions: Vec<HitRegion>,
+    pub modal_rect: Option<Rect>,
+    pub modal_outside_closes: bool,
+    pub opt_left_pane: Option<Rect>,
+    pub opt_right_pane: Option<Rect>,
+    pub header_rect: Option<Rect>,
+}
+
+impl HitMap {
+    pub fn clear(&mut self) {
+        self.regions.clear();
+        self.modal_rect = None;
+        self.modal_outside_closes = false;
+        self.opt_left_pane = None;
+        self.opt_right_pane = None;
+        self.header_rect = None;
+    }
+
+    pub fn push(&mut self, rect: Rect, target: MouseTarget) {
+        if rect.width > 0 && rect.height > 0 {
+            self.regions.push(HitRegion { rect, target });
+        }
+    }
+
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<MouseTarget> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|r| {
+                col >= r.rect.x && col < r.rect.right() && row >= r.rect.y && row < r.rect.bottom()
+            })
+            .map(|r| r.target)
+    }
+}
+
+fn rounded_block(app: &App) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(if app.icons.ascii {
+            BorderType::Plain
+        } else {
+            BorderType::Rounded
+        })
+}
+
+fn push_hint_tokens(
+    hit: &mut HitMap,
+    x_start: u16,
+    y: u16,
+    max_x: u16,
+    text: &str,
+    mapper: impl Fn(&str) -> Option<MouseTarget>,
+) {
+    let mut cur_x = x_start;
+    for seg in text.split("  ") {
+        let w = UnicodeWidthStr::width(seg) as u16;
+        if w > 0 && cur_x < max_x {
+            let clamped_w = w.min(max_x.saturating_sub(cur_x));
+            if seg.starts_with("u/r:") {
+                let left_w = (clamped_w / 2).max(1);
+                let right_w = clamped_w.saturating_sub(left_w);
+                hit.push(
+                    Rect::new(cur_x, y, left_w, 1),
+                    MouseTarget::FooterAction(Action::Undo),
+                );
+                if right_w > 0 {
+                    hit.push(
+                        Rect::new(cur_x + left_w, y, right_w, 1),
+                        MouseTarget::FooterAction(Action::Redo),
+                    );
+                }
+            } else if let Some(target) = mapper(seg) {
+                hit.push(Rect::new(cur_x, y, clamped_w, 1), target);
+            }
+        }
+        cur_x = cur_x.saturating_add(w).saturating_add(2);
+    }
+}
+
+fn push_table_rows(
+    hit: &mut HitMap,
+    table_area: Rect,
+    has_header: bool,
+    offset: usize,
+    total_len: usize,
+    make_target: impl Fn(usize) -> MouseTarget,
+) {
+    let header_rows: u16 = if has_header { 1 } else { 0 };
+    let first_y = table_area.y.saturating_add(1 + header_rows);
+    let max_rows = table_area.height.saturating_sub(2 + header_rows) as usize;
+    let width = table_area.width.saturating_sub(2);
+    let x = table_area.x.saturating_add(1);
+    for vis in 0..max_rows {
+        let idx = offset + vis;
+        if idx >= total_len {
+            break;
+        }
+        hit.push(
+            Rect::new(x, first_y + vis as u16, width, 1),
+            make_target(idx),
+        );
+    }
+}
 
 fn localized_preset_name(preset: OptimizerPreset) -> String {
     match preset {
@@ -73,6 +233,7 @@ fn localized_param_meta(key: &str) -> SysctlMeta {
 }
 
 pub fn draw(frame: &mut Frame<'_>, app: &App) {
+    let mut hit = HitMap::default();
     let theme = app.current_theme();
     let area = frame.area();
 
@@ -90,14 +251,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         ])
         .split(area);
 
-    draw_header(frame, app, chunks[0]);
+    draw_header(frame, app, chunks[0], &mut hit);
     match app.active_tab {
-        0 => draw_connections(frame, app, chunks[1]),
-        1 => draw_optimizer(frame, app, chunks[1]),
-        2 => draw_diagnostics(frame, app, chunks[1]),
-        _ => draw_history(frame, app, chunks[1]),
+        0 => draw_connections(frame, app, chunks[1], &mut hit),
+        1 => draw_optimizer(frame, app, chunks[1], &mut hit),
+        2 => draw_diagnostics(frame, app, chunks[1], &mut hit),
+        _ => draw_history(frame, app, chunks[1], &mut hit),
     }
-    draw_footer(frame, app, chunks[2]);
+    draw_footer(frame, app, chunks[2], &mut hit);
 
     match &app.modal {
         Modal::None => {}
@@ -105,48 +266,81 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             title,
             lines,
             subtitle,
-        } => draw_qr_modal(frame, app, title, lines, subtitle),
-        Modal::Password { ssid, buffer } => draw_password_modal(frame, app, ssid, buffer),
+        } => draw_qr_modal(frame, app, title, lines, subtitle, &mut hit),
+        Modal::Password { ssid, buffer } => draw_password_modal(frame, app, ssid, buffer, &mut hit),
         Modal::Enterprise {
             ssid,
             eap,
             identity,
             password,
             focus_field,
-        } => draw_enterprise_modal(frame, app, ssid, *eap, identity, password, *focus_field),
+        } => draw_enterprise_modal(
+            frame,
+            app,
+            ssid,
+            *eap,
+            identity,
+            password,
+            *focus_field,
+            &mut hit,
+        ),
         Modal::Hotspot {
             ssid,
             password,
             share_wifi,
             focus_field,
-        } => draw_hotspot_modal(frame, app, ssid, password, *share_wifi, *focus_field),
-        Modal::HotspotInfo => draw_hotspot_info_modal(frame, app),
+        } => draw_hotspot_modal(
+            frame,
+            app,
+            ssid,
+            password,
+            *share_wifi,
+            *focus_field,
+            &mut hit,
+        ),
+        Modal::HotspotInfo => draw_hotspot_info_modal(frame, app, &mut hit),
         Modal::InstallDeps {
             packages, command, ..
-        } => draw_install_deps_modal(frame, app, packages, command),
+        } => draw_install_deps_modal(frame, app, packages, command, &mut hit),
         Modal::EditSysctlParam {
             key, value, error, ..
-        } => draw_edit_sysctl_modal(frame, app, key, value, error.as_deref()),
+        } => draw_edit_sysctl_modal(frame, app, key, value, error.as_deref(), &mut hit),
         Modal::AddSysctlParam {
             key,
             value,
             focus_field,
             error,
-        } => draw_add_sysctl_modal(frame, app, key, value, *focus_field, error.as_deref()),
+        } => draw_add_sysctl_modal(
+            frame,
+            app,
+            key,
+            value,
+            *focus_field,
+            error.as_deref(),
+            &mut hit,
+        ),
         Modal::SaveProfile {
             name,
             mode,
             focus_field,
             error,
-        } => draw_save_profile_modal(frame, app, name, *mode, *focus_field, error.as_deref()),
+        } => draw_save_profile_modal(
+            frame,
+            app,
+            name,
+            *mode,
+            *focus_field,
+            error.as_deref(),
+            &mut hit,
+        ),
         Modal::HiddenWifi {
             ssid,
             password,
             focus_field,
             ..
-        } => draw_hidden_wifi_modal(frame, app, ssid, password, *focus_field),
+        } => draw_hidden_wifi_modal(frame, app, ssid, password, *focus_field, &mut hit),
         Modal::SudoPassword { buffer, error } => {
-            draw_sudo_modal(frame, app, buffer, error.as_deref())
+            draw_sudo_modal(frame, app, buffer, error.as_deref(), &mut hit)
         }
         Modal::SafeRevert { description } => {
             let secs = app
@@ -154,10 +348,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
                 .as_ref()
                 .map(|g| g.remaining_secs())
                 .unwrap_or(SAFE_REVERT_SECS);
-            draw_safe_revert_modal(frame, app, description, secs);
+            draw_safe_revert_modal(frame, app, description, secs, &mut hit);
         }
-        Modal::Help => draw_help_modal(frame, app),
+        Modal::Help => draw_help_modal(frame, app, &mut hit),
     }
+
+    *app.hit_map.lock().unwrap() = hit;
 }
 
 fn fmt_hop_compact(label: &str, hop: &HopLatency) -> String {
@@ -167,17 +363,15 @@ fn fmt_hop_compact(label: &str, hop: &HopLatency) -> String {
     }
 }
 
-fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect, hit: &mut HitMap) {
     let theme = app.current_theme();
-    let titles: Vec<Line<'_>> = [
+    let raw_titles = [
         tr("app.tab_connections"),
         tr("app.tab_optimizer"),
         tr("app.tab_diagnostics"),
         tr("app.tab_history"),
-    ]
-    .into_iter()
-    .map(Line::from)
-    .collect();
+    ];
+    let titles: Vec<Line<'_>> = raw_titles.iter().cloned().map(Line::from).collect();
 
     let sudo_badge = if app.privilege.is_root() || app.privilege.has_valid_cache() {
         format!(" | {}", tr("sudo.cached"))
@@ -192,21 +386,62 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         fmt_hop_compact("DNS", &app.diagnostics.dns),
     );
 
+    let loc_str = &*rust_i18n::locale();
+    let prefix = format!(" {} {} | ", app.icons.wifi, tr("app.title"));
     let header_title = format!(
-        " {} {} | {} | {}{}{} ",
-        app.icons.wifi,
-        tr("app.title"),
-        theme.name,
-        &*rust_i18n::locale(),
-        sudo_badge,
-        hop_bar
+        "{prefix}{} | {}{}{hop_bar} ",
+        theme.name, loc_str, sudo_badge
     );
+
+    let max_x = area.right().saturating_sub(1);
+    let mut cur_x = area
+        .x
+        .saturating_add(1)
+        .saturating_add(UnicodeWidthStr::width(prefix.as_str()) as u16);
+    let theme_w = UnicodeWidthStr::width(theme.name.as_str()) as u16;
+    if cur_x < max_x {
+        hit.push(
+            Rect::new(cur_x, area.y, theme_w.min(max_x - cur_x), 1),
+            MouseTarget::CycleTheme,
+        );
+    }
+    cur_x = cur_x.saturating_add(theme_w).saturating_add(3); // " | "
+    let loc_w = UnicodeWidthStr::width(loc_str) as u16;
+    if cur_x < max_x {
+        hit.push(
+            Rect::new(cur_x, area.y, loc_w.min(max_x - cur_x), 1),
+            MouseTarget::CycleLocale,
+        );
+    }
+    cur_x = cur_x
+        .saturating_add(loc_w)
+        .saturating_add(UnicodeWidthStr::width(sudo_badge.as_str()) as u16)
+        .saturating_add(3); // " | "
+    let hop_inner_w = UnicodeWidthStr::width(hop_bar.as_str()).saturating_sub(3) as u16;
+    if cur_x < max_x && hop_inner_w > 0 {
+        hit.push(
+            Rect::new(cur_x, area.y, hop_inner_w.min(max_x - cur_x), 1),
+            MouseTarget::HeaderHops,
+        );
+    }
+
+    hit.header_rect = Some(area);
+    let mut tab_x = area.x.saturating_add(1);
+    for (idx, t) in raw_titles.iter().enumerate() {
+        let tab_w = (UnicodeWidthStr::width(t.as_str()) as u16).saturating_add(2);
+        if tab_x < max_x {
+            hit.push(
+                Rect::new(tab_x, area.y.saturating_add(1), tab_w.min(max_x - tab_x), 1),
+                MouseTarget::Tab(idx),
+            );
+        }
+        tab_x = tab_x.saturating_add(tab_w).saturating_add(1); // 1-col "│" divider
+    }
 
     let tabs = Tabs::new(titles)
         .select(app.active_tab)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.border))
                 .title(Span::styled(
                     header_title,
@@ -225,7 +460,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(tabs, area);
 }
 
-fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect, hit: &mut HitMap) {
     let theme = app.current_theme();
     let (hs_area_opt, list_area) = if app.active_hotspot.is_some() && area.height >= 10 {
         let split = Layout::default()
@@ -255,6 +490,8 @@ fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
             (None, Some(ssid)) => ssid.clone(),
             (None, None) => "--".into(),
         };
+        let persists = tr("hotspot.persists_note");
+        let banner_actions = tr("hotspot.banner_actions");
         let lines = vec![
             Line::from(format!(
                 "SSID: {}  |  {}: {}  |  {}: {}  |  {}: {}",
@@ -277,18 +514,13 @@ fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 uplink
             )),
             Line::from(Span::styled(
-                format!(
-                    "{}  |  {}",
-                    tr("hotspot.persists_note"),
-                    tr("hotspot.banner_actions")
-                ),
+                format!("{persists}  |  {banner_actions}"),
                 Style::default().fg(theme.muted),
             )),
         ];
         let hs_p = Paragraph::new(lines)
             .block(
-                Block::default()
-                    .borders(Borders::ALL)
+                rounded_block(app)
                     .border_style(Style::default().fg(theme.success))
                     .title(Span::styled(
                         format!(" {} {} ", app.icons.wifi, tr("hotspot.active_title")),
@@ -300,21 +532,71 @@ fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .style(Style::default().fg(theme.fg))
             .wrap(Wrap { trim: true });
         frame.render_widget(hs_p, hs_area);
+
+        hit.push(hs_area, MouseTarget::HotspotBannerInfo);
+        let actions_x = hs_area
+            .x
+            .saturating_add(1)
+            .saturating_add(UnicodeWidthStr::width(persists.as_str()) as u16)
+            .saturating_add(5); // "  |  "
+        push_hint_tokens(
+            hit,
+            actions_x,
+            hs_area.y.saturating_add(3),
+            hs_area.right().saturating_sub(1),
+            &banner_actions,
+            |seg| {
+                if seg.starts_with("[H]") {
+                    Some(MouseTarget::HotspotBannerInfo)
+                } else if seg.starts_with("[X]") {
+                    Some(MouseTarget::HotspotBannerStop)
+                } else if seg.starts_with("[v]") {
+                    Some(MouseTarget::HotspotBannerTogglePass)
+                } else {
+                    None
+                }
+            },
+        );
     }
 
     let filtered = app.filtered_networks();
 
-    let mut block_title = format!(" {} ", tr("app.tab_connections"));
-    if !app.filter_query.is_empty() {
-        block_title.push_str(&format!("[/{}] ", app.filter_query));
-    }
-    if let Some(portal_url) = &app.portal_url {
+    let tab_title = format!(" {} ", tr("app.tab_connections"));
+    let filter_badge = if !app.filter_query.is_empty() {
+        format!("[/{}] ", app.filter_query)
+    } else {
+        String::new()
+    };
+    let portal_badge = if let Some(portal_url) = &app.portal_url {
         let msg = tr("conn.portal_detected").replace("%{url}", portal_url);
-        block_title.push_str(&format!("! {msg} "));
+        format!("! {msg} ")
+    } else {
+        String::new()
+    };
+    let block_title = format!("{tab_title}{filter_badge}{portal_badge}");
+
+    let max_x = list_area.right().saturating_sub(1);
+    let title_x = list_area.x.saturating_add(1);
+    let title_w = (UnicodeWidthStr::width(tab_title.as_str())
+        + UnicodeWidthStr::width(filter_badge.as_str())) as u16;
+    if title_x < max_x && title_w > 0 {
+        hit.push(
+            Rect::new(title_x, list_area.y, title_w.min(max_x - title_x), 1),
+            MouseTarget::StartFilter,
+        );
+    }
+    if !portal_badge.is_empty() {
+        let px = title_x.saturating_add(title_w);
+        let pw = UnicodeWidthStr::width(portal_badge.as_str()) as u16;
+        if px < max_x {
+            hit.push(
+                Rect::new(px, list_area.y, pw.min(max_x - px), 1),
+                MouseTarget::PortalBanner,
+            );
+        }
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let block = rounded_block(app)
         .border_style(Style::default().fg(theme.border))
         .title(Span::styled(
             block_title,
@@ -338,6 +620,7 @@ fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .style(Style::default().fg(theme.muted))
             .alignment(Alignment::Center);
         frame.render_widget(p, list_area);
+        hit.push(list_area, MouseTarget::EmptyConnectionsRescan);
         return;
     }
 
@@ -420,10 +703,19 @@ fn draw_connections(frame: &mut Frame<'_>, app: &App, area: Rect) {
     .header(header)
     .block(block);
 
-    frame.render_widget(table, list_area);
+    let mut conn_state = TableState::default().with_selected(Some(app.selected_index));
+    frame.render_stateful_widget(table, list_area, &mut conn_state);
+    push_table_rows(
+        hit,
+        list_area,
+        true,
+        conn_state.offset(),
+        filtered.len(),
+        MouseTarget::ConnectionRow,
+    );
 }
 
-fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect, hit: &mut HitMap) {
     let theme = app.current_theme();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -450,8 +742,7 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
     let live_p = Paragraph::new(live_text)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.border))
                 .title(Span::styled(
                     format!(" {} ", tr("opt.live_title")),
@@ -463,11 +754,14 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .style(Style::default().fg(theme.fg))
         .wrap(Wrap { trim: true });
     frame.render_widget(live_p, chunks[0]);
+    hit.push(chunks[0], MouseTarget::OptimizerLiveBar);
 
     let mid_chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
         .split(chunks[1]);
+    hit.opt_left_pane = Some(mid_chunks[0]);
+    hit.opt_right_pane = Some(mid_chunks[1]);
 
     // Left Pane: Presets/Profiles table (top) + Preset description box (bottom)
     let left_chunks = Layout::default()
@@ -515,8 +809,7 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         theme.accent
     };
     let left_table = Table::new(left_rows, [Constraint::Length(2), Constraint::Min(14)]).block(
-        Block::default()
-            .borders(Borders::ALL)
+        rounded_block(app)
             .border_style(Style::default().fg(left_border))
             .title(Span::styled(
                 format!(" {} ", tr("opt.presets_short")),
@@ -525,6 +818,15 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
     let mut left_state = TableState::default().with_selected(Some(app.optimizer_selected));
     frame.render_stateful_widget(left_table, left_chunks[0], &mut left_state);
+    hit.push(left_chunks[0], MouseTarget::OptimizerFocusPresets);
+    push_table_rows(
+        hit,
+        left_chunks[0],
+        false,
+        left_state.offset(),
+        sources.len(),
+        MouseTarget::OptimizerSourceRow,
+    );
 
     let preset_desc = match sources.get(app.optimizer_selected) {
         Some(OptimizerSource::Preset(p)) => localized_preset_desc(*p),
@@ -550,8 +852,7 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     };
     let desc_p = Paragraph::new(preset_desc)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.border))
                 .title(Span::styled(
                     format!(" {} ", tr("opt.preset_desc_title")),
@@ -561,6 +862,7 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .style(Style::default().fg(theme.fg))
         .wrap(Wrap { trim: true });
     frame.render_widget(desc_p, left_chunks[1]);
+    hit.push(left_chunks[1], MouseTarget::OptimizerFocusPresets);
 
     // Right Pane: Parameters Table (top) + Selected Parameter Detail Box (bottom)
     let right_chunks = Layout::default()
@@ -665,6 +967,7 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
         _ => app.optimizer_draft.name.clone(),
     };
+    let total_params = param_rows.len();
     let right_table = Table::new(
         param_rows,
         [
@@ -677,8 +980,7 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     )
     .header(param_header)
     .block(
-        Block::default()
-            .borders(Borders::ALL)
+        rounded_block(app)
             .border_style(Style::default().fg(right_border))
             .title(Span::styled(
                 format!(
@@ -692,6 +994,15 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
     let mut right_state = TableState::default().with_selected(Some(app.optimizer_param_selected));
     frame.render_stateful_widget(right_table, right_chunks[0], &mut right_state);
+    hit.push(right_chunks[0], MouseTarget::OptimizerFocusParams);
+    push_table_rows(
+        hit,
+        right_chunks[0],
+        true,
+        right_state.offset(),
+        total_params,
+        MouseTarget::OptimizerParamRow,
+    );
 
     // Parameter Detail Box for currently highlighted parameter
     let (sel_key, sel_target, sel_live) = if app.optimizer_param_selected == 0 {
@@ -742,8 +1053,7 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     ];
     let detail_p = Paragraph::new(detail_lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.border))
                 .title(Span::styled(
                     format!(" {} ", tr("opt.detail_title")),
@@ -752,23 +1062,46 @@ fn draw_optimizer(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(detail_p, right_chunks[1]);
+    hit.push(right_chunks[1], MouseTarget::OptimizerFocusParams);
 
+    let controls_hint = tr("opt.controls_hint");
     let hint_p = Paragraph::new(format!(
-        "{} | {}: {}",
-        tr("opt.controls_hint"),
+        "{controls_hint} | {}: {}",
         tr("opt.label_profiles"),
         app.profiles.len()
     ))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.border)),
-    )
+    .block(rounded_block(app).border_style(Style::default().fg(theme.border)))
     .style(Style::default().fg(theme.muted));
     frame.render_widget(hint_p, chunks[2]);
+    push_hint_tokens(
+        hit,
+        chunks[2].x.saturating_add(1),
+        chunks[2].y.saturating_add(1),
+        chunks[2].right().saturating_sub(1),
+        &controls_hint,
+        |seg| {
+            if seg.starts_with("e:") {
+                Some(MouseTarget::OptimizerEdit)
+            } else if seg.starts_with("a:") {
+                Some(MouseTarget::OptimizerAction(Action::AddOptimizerParam))
+            } else if seg.starts_with("d:") {
+                Some(MouseTarget::OptimizerAction(Action::DeleteOptimizerParam))
+            } else if seg.starts_with("Enter/A:") {
+                Some(MouseTarget::OptimizerAction(Action::ApplyRuntime))
+            } else if seg.starts_with("P:") {
+                Some(MouseTarget::OptimizerAction(Action::ApplyPersistent))
+            } else if seg.starts_with("S:") {
+                Some(MouseTarget::OptimizerAction(Action::SaveOptimizerProfile))
+            } else if seg.starts_with("Esc:") {
+                Some(MouseTarget::OptimizerFocusPresets)
+            } else {
+                None
+            }
+        },
+    );
 }
 
-fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect, hit: &mut HitMap) {
     let theme = app.current_theme();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -808,8 +1141,7 @@ fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ],
     )
     .block(
-        Block::default()
-            .borders(Borders::ALL)
+        rounded_block(app)
             .border_style(Style::default().fg(theme.border))
             .title(Span::styled(
                 format!(" {} ", tr("diag.hops_title")),
@@ -819,6 +1151,7 @@ fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
             )),
     );
     frame.render_widget(hops_table, chunks[0]);
+    hit.push(chunks[0], MouseTarget::DiagnosticsHops);
 
     let bloat_body = if app.bufferbloat_running {
         vec![Line::from(Span::styled(
@@ -867,8 +1200,7 @@ fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let bloat_p = Paragraph::new(bloat_body)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.border))
                 .title(Span::styled(
                     format!(" {} ", tr("diag.bloat_title")),
@@ -878,13 +1210,33 @@ fn draw_diagnostics(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true });
     frame.render_widget(bloat_p, chunks[1]);
+    hit.push(chunks[1], MouseTarget::DiagnosticsBufferbloat);
 }
 
-fn draw_history(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_history(frame: &mut Frame<'_>, app: &App, area: Rect, hit: &mut HitMap) {
     let theme = app.current_theme();
-    let title = format!(" {} ({}) ", tr("app.tab_history"), tr("history.hints"));
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let tab_lbl = tr("app.tab_history");
+    let hints_lbl = tr("history.hints");
+    let title = format!(" {tab_lbl} ({hints_lbl}) ");
+    let prefix_w = (1 + UnicodeWidthStr::width(tab_lbl.as_str()) + 2) as u16;
+    push_hint_tokens(
+        hit,
+        area.x.saturating_add(1).saturating_add(prefix_w),
+        area.y,
+        area.right().saturating_sub(1),
+        &hints_lbl,
+        |seg| {
+            if seg.starts_with("u:") {
+                Some(MouseTarget::HistoryUndo)
+            } else if seg.starts_with("r:") {
+                Some(MouseTarget::HistoryRedo)
+            } else {
+                None
+            }
+        },
+    );
+
+    let block = rounded_block(app)
         .border_style(Style::default().fg(theme.border))
         .title(Span::styled(
             title,
@@ -957,6 +1309,7 @@ fn draw_history(frame: &mut Frame<'_>, app: &App, area: Rect) {
         })
         .collect();
 
+    let total_rows = rows.len();
     let table = Table::new(
         rows,
         [
@@ -971,7 +1324,16 @@ fn draw_history(frame: &mut Frame<'_>, app: &App, area: Rect) {
     .header(header)
     .block(block);
 
-    frame.render_widget(table, area);
+    let mut hist_state = TableState::default().with_selected(Some(app.history_selected));
+    frame.render_stateful_widget(table, area, &mut hist_state);
+    push_table_rows(
+        hit,
+        area,
+        true,
+        hist_state.offset(),
+        total_rows,
+        MouseTarget::HistoryRow,
+    );
 }
 
 fn format_unix_hms(secs: u64) -> String {
@@ -982,37 +1344,104 @@ fn format_unix_hms(secs: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}Z")
 }
 
-fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect, hit: &mut HitMap) {
     let theme = app.current_theme();
-    let (content, fg) = match app.input_mode {
-        InputMode::Filter => (
-            format!("{}{}_", tr("footer.filter_prompt"), app.filter_query),
-            theme.accent,
-        ),
+    let hints = tr("footer.hints");
+    let (content, fg, hints_offset_x) = match app.input_mode {
+        InputMode::Filter => {
+            hit.push(area, MouseTarget::FooterFilterInput);
+            (
+                format!("{}{}_", tr("footer.filter_prompt"), app.filter_query),
+                theme.accent,
+                None,
+            )
+        }
         InputMode::Normal => {
             if let Some(status) = &app.status_message {
-                (
-                    format!("{} | {}", status, tr("footer.hints")),
-                    theme.warning,
-                )
+                let prefix = format!("{status} | ");
+                let off = UnicodeWidthStr::width(prefix.as_str()) as u16;
+                (format!("{prefix}{hints}"), theme.warning, Some(off))
             } else {
-                (tr("footer.hints"), theme.muted)
+                (hints.clone(), theme.muted, Some(0))
             }
         }
-        InputMode::Password => (tr("footer.hints"), theme.muted),
+        InputMode::Password => (hints.clone(), theme.muted, None),
     };
 
+    if let Some(off) = hints_offset_x {
+        push_hint_tokens(
+            hit,
+            area.x.saturating_add(1).saturating_add(off),
+            area.y.saturating_add(1),
+            area.right().saturating_sub(1),
+            &hints,
+            |seg| {
+                let act = if seg.starts_with("Enter:") {
+                    Action::Activate
+                } else if seg.starts_with("H:") {
+                    Action::StartHotspot
+                } else if seg.starts_with("X:") {
+                    Action::StopHotspot
+                } else if seg.starts_with("b:") {
+                    Action::RunBufferbloat
+                } else if seg.starts_with("e:") {
+                    Action::EditOptimizer
+                } else if seg.starts_with("P:") {
+                    Action::ApplyPersistent
+                } else if seg.starts_with("S:") {
+                    Action::SaveOptimizerProfile
+                } else if seg.starts_with("t:") {
+                    Action::CycleTheme
+                } else if seg.starts_with("L:") {
+                    Action::CycleLanguage
+                } else if seg.starts_with("?:") {
+                    Action::ToggleHelp
+                } else if seg.starts_with("Q:") {
+                    Action::Quit
+                } else {
+                    return None;
+                };
+                Some(MouseTarget::FooterAction(act))
+            },
+        );
+    }
+
     let p = Paragraph::new(content)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.border)),
-        )
+        .block(rounded_block(app).border_style(Style::default().fg(theme.border)))
         .style(Style::default().fg(fg));
     frame.render_widget(p, area);
 }
 
-fn draw_qr_modal(frame: &mut Frame<'_>, app: &App, title: &str, lines: &[String], subtitle: &str) {
+fn begin_modal_hit(hit: &mut HitMap, area: Rect, outside_closes: bool) {
+    hit.regions.clear();
+    hit.modal_rect = Some(area);
+    hit.modal_outside_closes = outside_closes;
+}
+
+fn push_modal_hint_tokens(hit: &mut HitMap, x_start: u16, y: u16, max_x: u16, hint: &str) {
+    push_hint_tokens(hit, x_start, y, max_x, hint, |seg| {
+        if seg.starts_with("Enter:") || seg.starts_with("[Enter/y]") {
+            Some(MouseTarget::ModalSubmit)
+        } else if seg.starts_with("Esc:") || seg.starts_with("[Esc/n]") {
+            Some(MouseTarget::ModalClose)
+        } else if seg.starts_with("Tab:") {
+            Some(MouseTarget::ModalKey('\t'))
+        } else if seg.starts_with("Space:") {
+            Some(MouseTarget::ModalKey(' '))
+        } else {
+            None
+        }
+    });
+}
+
+fn draw_qr_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    title: &str,
+    lines: &[String],
+    subtitle: &str,
+    hit: &mut HitMap,
+) {
     let theme = app.current_theme();
     let qr_width = lines
         .first()
@@ -1025,6 +1454,8 @@ fn draw_qr_modal(frame: &mut Frame<'_>, app: &App, title: &str, lines: &[String]
 
     let area = centered_rect(qr_width, qr_height, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
+    hit.push(area, MouseTarget::ModalClose);
 
     let mut body: Vec<Line<'_>> = Vec::with_capacity(lines.len() + 3);
     for l in lines {
@@ -1043,8 +1474,7 @@ fn draw_qr_modal(frame: &mut Frame<'_>, app: &App, title: &str, lines: &[String]
         Style::default().fg(theme.muted),
     )));
 
-    let block = Block::default()
-        .borders(Borders::ALL)
+    let block = rounded_block(app)
         .border_style(Style::default().fg(theme.accent))
         .style(Style::default().bg(theme.surface).fg(theme.fg))
         .title(format!(" {} {} ", app.icons.qr, title));
@@ -1055,17 +1485,57 @@ fn draw_qr_modal(frame: &mut Frame<'_>, app: &App, title: &str, lines: &[String]
     frame.render_widget(p, area);
 }
 
-fn draw_password_modal(frame: &mut Frame<'_>, app: &App, ssid: &str, buffer: &Zeroizing<String>) {
+fn draw_password_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    ssid: &str,
+    buffer: &Zeroizing<String>,
+    hit: &mut HitMap,
+) {
     let theme = app.current_theme();
     let area = centered_rect(58, 5, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
 
     let masked = "*".repeat(buffer.chars().count());
     let prompt = tr("footer.password_prompt").replace("%{ssid}", ssid);
+    let lock_prefix = format!(" {} ", app.icons.lock);
+    let lock_w = UnicodeWidthStr::width(lock_prefix.as_str()) as u16;
+    if let Some(enter_off) = prompt.find("Enter=") {
+        let x = area.x.saturating_add(1).saturating_add(lock_w)
+            + UnicodeWidthStr::width(&prompt[..enter_off]) as u16;
+        if let Some(comma_rel) = prompt[enter_off..].find(',') {
+            hit.push(
+                Rect::new(
+                    x,
+                    area.y,
+                    UnicodeWidthStr::width(&prompt[enter_off..enter_off + comma_rel]) as u16,
+                    1,
+                ),
+                MouseTarget::ModalSubmit,
+            );
+        }
+    }
+    if let Some(esc_off) = prompt.find("Esc=") {
+        let x = area.x.saturating_add(1).saturating_add(lock_w)
+            + UnicodeWidthStr::width(&prompt[..esc_off]) as u16;
+        let end = prompt[esc_off..]
+            .find(')')
+            .unwrap_or(prompt.len() - esc_off);
+        hit.push(
+            Rect::new(
+                x,
+                area.y,
+                UnicodeWidthStr::width(&prompt[esc_off..esc_off + end]) as u16,
+                1,
+            ),
+            MouseTarget::ModalClose,
+        );
+    }
+
     let p = Paragraph::new(format!("{masked}_"))
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} {prompt} ", app.icons.lock)),
@@ -1074,6 +1544,7 @@ fn draw_password_modal(frame: &mut Frame<'_>, app: &App, ssid: &str, buffer: &Ze
     frame.render_widget(p, area);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_enterprise_modal(
     frame: &mut Frame<'_>,
     app: &App,
@@ -1082,10 +1553,12 @@ fn draw_enterprise_modal(
     identity: &str,
     password: &Zeroizing<String>,
     focus_field: usize,
+    hit: &mut HitMap,
 ) {
     let theme = app.current_theme();
     let area = centered_rect(68, 8, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
 
     let masked = "*".repeat(password.chars().count());
     let field_style = |idx: usize| {
@@ -1098,6 +1571,7 @@ fn draw_enterprise_modal(
         }
     };
 
+    let hint = tr("enterprise.hint");
     let lines = vec![
         Line::from(Span::styled(
             format!("SSID: {ssid}"),
@@ -1125,16 +1599,34 @@ fn draw_enterprise_modal(
             ),
             field_style(2),
         )),
-        Line::from(Span::styled(
-            tr("enterprise.hint"),
-            Style::default().fg(theme.muted),
-        )),
+        Line::from(Span::styled(hint.clone(), Style::default().fg(theme.muted))),
     ];
+
+    let inner_w = area.width.saturating_sub(2);
+    let inner_x = area.x.saturating_add(1);
+    hit.push(
+        Rect::new(inner_x, area.y + 2, inner_w, 1),
+        MouseTarget::ModalToggleAndFocus(0),
+    );
+    hit.push(
+        Rect::new(inner_x, area.y + 3, inner_w, 1),
+        MouseTarget::ModalFocusField(1),
+    );
+    hit.push(
+        Rect::new(inner_x, area.y + 4, inner_w, 1),
+        MouseTarget::ModalFocusField(2),
+    );
+    push_modal_hint_tokens(
+        hit,
+        inner_x,
+        area.y + 5,
+        area.right().saturating_sub(1),
+        &hint,
+    );
 
     let p = Paragraph::new(lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} {} ", app.icons.lock, tr("enterprise.title"))),
@@ -1150,10 +1642,12 @@ fn draw_hotspot_modal(
     password: &Zeroizing<String>,
     share_wifi: bool,
     focus_field: usize,
+    hit: &mut HitMap,
 ) {
     let theme = app.current_theme();
     let area = centered_rect(72, 8, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
 
     let masked = "*".repeat(password.chars().count());
     let field_style = |idx: usize| {
@@ -1175,6 +1669,7 @@ fn draw_hotspot_modal(
             tr("common.off")
         }
     );
+    let hint = tr("hotspot.hint");
 
     let lines = vec![
         Line::from(Span::styled(
@@ -1196,16 +1691,34 @@ fn draw_hotspot_modal(
             field_style(1),
         )),
         Line::from(Span::styled(share_label, field_style(2))),
-        Line::from(Span::styled(
-            tr("hotspot.hint"),
-            Style::default().fg(theme.muted),
-        )),
+        Line::from(Span::styled(hint.clone(), Style::default().fg(theme.muted))),
     ];
+
+    let inner_w = area.width.saturating_sub(2);
+    let inner_x = area.x.saturating_add(1);
+    hit.push(
+        Rect::new(inner_x, area.y + 1, inner_w, 1),
+        MouseTarget::ModalFocusField(0),
+    );
+    hit.push(
+        Rect::new(inner_x, area.y + 2, inner_w, 1),
+        MouseTarget::ModalFocusField(1),
+    );
+    hit.push(
+        Rect::new(inner_x, area.y + 3, inner_w, 1),
+        MouseTarget::ModalToggleAndFocus(2),
+    );
+    push_modal_hint_tokens(
+        hit,
+        inner_x,
+        area.y + 4,
+        area.right().saturating_sub(1),
+        &hint,
+    );
 
     let p = Paragraph::new(lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} {} ", app.icons.wifi, tr("hotspot.title"))),
@@ -1214,13 +1727,14 @@ fn draw_hotspot_modal(
     frame.render_widget(p, area);
 }
 
-fn draw_hotspot_info_modal(frame: &mut Frame<'_>, app: &App) {
+fn draw_hotspot_info_modal(frame: &mut Frame<'_>, app: &App, hit: &mut HitMap) {
     let Some(hs) = &app.active_hotspot else {
         return;
     };
     let theme = app.current_theme();
     let area = centered_rect(72, 11, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
 
     let pw = match &hs.password {
         Some(p) if app.show_hotspot_password => p.clone(),
@@ -1238,6 +1752,7 @@ fn draw_hotspot_info_modal(frame: &mut Frame<'_>, app: &App) {
         (Some(i), None) => i.clone(),
         _ => "--".into(),
     };
+    let info_hint = tr("hotspot.info_hint");
 
     let lines = vec![
         Line::from(format!(
@@ -1266,15 +1781,43 @@ fn draw_hotspot_info_modal(frame: &mut Frame<'_>, app: &App) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            tr("hotspot.info_hint"),
+            info_hint.clone(),
             Style::default().fg(theme.muted),
         )),
     ];
 
+    let inner_x = area.x.saturating_add(1);
+    let inner_w = area.width.saturating_sub(2);
+    hit.push(
+        Rect::new(inner_x, area.y + 2, inner_w, 1),
+        MouseTarget::ModalKey('v'),
+    );
+    push_hint_tokens(
+        hit,
+        inner_x,
+        area.y + 8,
+        area.right().saturating_sub(1),
+        &info_hint,
+        |seg| {
+            if seg.starts_with("v:") {
+                Some(MouseTarget::ModalKey('v'))
+            } else if seg.starts_with("q:") {
+                Some(MouseTarget::ModalKey('q'))
+            } else if seg.starts_with("x/") {
+                Some(MouseTarget::ModalKey('x'))
+            } else if seg.starts_with("n:") {
+                Some(MouseTarget::ModalKey('n'))
+            } else if seg.starts_with("Esc:") {
+                Some(MouseTarget::ModalClose)
+            } else {
+                None
+            }
+        },
+    );
+
     let p = Paragraph::new(lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.success))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} {} ", app.icons.wifi, tr("hotspot.info_title"))),
@@ -1283,13 +1826,27 @@ fn draw_hotspot_info_modal(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(p, area);
 }
 
-fn draw_install_deps_modal(frame: &mut Frame<'_>, app: &App, packages: &[String], command: &str) {
+fn draw_install_deps_modal(
+    frame: &mut Frame<'_>,
+    app: &App,
+    packages: &[String],
+    command: &str,
+    hit: &mut HitMap,
+) {
     let theme = app.current_theme();
     let area = centered_rect(76, 10, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
+
+    let block = rounded_block(app)
+        .border_style(Style::default().fg(theme.warning))
+        .style(Style::default().bg(theme.surface).fg(theme.fg))
+        .title(format!(" {} {} ", app.icons.wifi, tr("deps.title")));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
     let prompt = tr("deps.prompt").replace("%{pkgs}", &packages.join(", "));
-    let lines = vec![
+    let body_lines = vec![
         Line::from(Span::styled(prompt, Style::default().fg(theme.fg))),
         Line::from(""),
         Line::from(Span::styled(
@@ -1298,23 +1855,31 @@ fn draw_install_deps_modal(frame: &mut Frame<'_>, app: &App, packages: &[String]
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(""),
-        Line::from(Span::styled(
-            tr("deps.hint"),
-            Style::default().fg(theme.accent),
-        )),
     ];
+    let body_area = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    frame.render_widget(
+        Paragraph::new(body_lines).wrap(Wrap { trim: true }),
+        body_area,
+    );
 
-    let p = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.warning))
-                .style(Style::default().bg(theme.surface).fg(theme.fg))
-                .title(format!(" {} {} ", app.icons.wifi, tr("deps.title"))),
-        )
-        .wrap(Wrap { trim: true });
-    frame.render_widget(p, area);
+    if inner.height >= 1 {
+        let hint = tr("deps.hint");
+        let hint_y = inner.bottom().saturating_sub(1);
+        let hint_area = Rect::new(inner.x, hint_y, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                hint.clone(),
+                Style::default().fg(theme.accent),
+            )),
+            hint_area,
+        );
+        push_modal_hint_tokens(hit, inner.x, hint_y, inner.right(), &hint);
+    }
 }
 
 fn draw_edit_sysctl_modal(
@@ -1323,15 +1888,24 @@ fn draw_edit_sysctl_modal(
     key: &str,
     value: &str,
     error: Option<&str>,
+    hit: &mut HitMap,
 ) {
     let theme = app.current_theme();
     let area = centered_rect(76, 10, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
+
+    let block = rounded_block(app)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.surface).fg(theme.fg))
+        .title(format!(" {} ", tr("opt.edit_title")));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
     let meta = localized_param_meta(key);
     let live = read_sysctl_key(key).unwrap_or_else(|| "--".into());
 
-    let mut lines = vec![
+    let lines = vec![
         Line::from(Span::styled(
             format!("{} ({})", meta.name, meta.key),
             Style::default()
@@ -1359,28 +1933,31 @@ fn draw_edit_sysctl_modal(
                 .add_modifier(Modifier::BOLD),
         )),
     ];
-    if let Some(err) = error {
-        lines.push(Line::from(Span::styled(
-            err,
-            Style::default().fg(theme.error),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            tr("opt.edit_hint"),
-            Style::default().fg(theme.muted),
-        )));
-    }
+    let body_area = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body_area);
 
-    let p = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.accent))
-                .style(Style::default().bg(theme.surface).fg(theme.fg))
-                .title(format!(" {} ", tr("opt.edit_title"))),
-        )
-        .wrap(Wrap { trim: true });
-    frame.render_widget(p, area);
+    if inner.height >= 1 {
+        let bottom_y = inner.bottom().saturating_sub(1);
+        let bottom_area = Rect::new(inner.x, bottom_y, inner.width, 1);
+        if let Some(err) = error {
+            frame.render_widget(
+                Paragraph::new(Span::styled(err, Style::default().fg(theme.error))),
+                bottom_area,
+            );
+        } else {
+            let hint = tr("opt.edit_hint");
+            frame.render_widget(
+                Paragraph::new(Span::styled(hint.clone(), Style::default().fg(theme.muted))),
+                bottom_area,
+            );
+            push_modal_hint_tokens(hit, inner.x, bottom_y, inner.right(), &hint);
+        }
+    }
 }
 
 fn draw_add_sysctl_modal(
@@ -1390,10 +1967,12 @@ fn draw_add_sysctl_modal(
     value: &str,
     focus_field: usize,
     error: Option<&str>,
+    hit: &mut HitMap,
 ) {
     let theme = app.current_theme();
     let area = centered_rect(70, 7, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
 
     let field_style = |idx: usize| {
         if focus_field == idx {
@@ -1425,22 +2004,39 @@ fn draw_add_sysctl_modal(
             field_style(1),
         )),
     ];
+    let inner_x = area.x.saturating_add(1);
+    let inner_w = area.width.saturating_sub(2);
+    hit.push(
+        Rect::new(inner_x, area.y + 1, inner_w, 1),
+        MouseTarget::ModalFocusField(0),
+    );
+    hit.push(
+        Rect::new(inner_x, area.y + 2, inner_w, 1),
+        MouseTarget::ModalFocusField(1),
+    );
     if let Some(err) = error {
         lines.push(Line::from(Span::styled(
             err,
             Style::default().fg(theme.error),
         )));
     } else {
+        let hint = tr("opt.add_hint");
+        push_modal_hint_tokens(
+            hit,
+            inner_x,
+            area.y + 3,
+            area.right().saturating_sub(1),
+            &hint,
+        );
         lines.push(Line::from(Span::styled(
-            tr("opt.add_hint"),
+            hint,
             Style::default().fg(theme.muted),
         )));
     }
 
     let p = Paragraph::new(lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} ", tr("opt.add_title"))),
@@ -1456,10 +2052,12 @@ fn draw_save_profile_modal(
     mode: ApplyMode,
     focus_field: usize,
     error: Option<&str>,
+    hit: &mut HitMap,
 ) {
     let theme = app.current_theme();
     let area = centered_rect(72, 7, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
 
     let field_style = |idx: usize| {
         if focus_field == idx {
@@ -1490,22 +2088,39 @@ fn draw_save_profile_modal(
             field_style(1),
         )),
     ];
+    let inner_x = area.x.saturating_add(1);
+    let inner_w = area.width.saturating_sub(2);
+    hit.push(
+        Rect::new(inner_x, area.y + 1, inner_w, 1),
+        MouseTarget::ModalFocusField(0),
+    );
+    hit.push(
+        Rect::new(inner_x, area.y + 2, inner_w, 1),
+        MouseTarget::ModalToggleAndFocus(1),
+    );
     if let Some(err) = error {
         lines.push(Line::from(Span::styled(
             err,
             Style::default().fg(theme.error),
         )));
     } else {
+        let hint = tr("opt.save_hint");
+        push_modal_hint_tokens(
+            hit,
+            inner_x,
+            area.y + 3,
+            area.right().saturating_sub(1),
+            &hint,
+        );
         lines.push(Line::from(Span::styled(
-            tr("opt.save_hint"),
+            hint,
             Style::default().fg(theme.muted),
         )));
     }
 
     let p = Paragraph::new(lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} ", tr("opt.save_title"))),
@@ -1520,10 +2135,12 @@ fn draw_hidden_wifi_modal(
     ssid: &str,
     password: &Zeroizing<String>,
     focus_field: usize,
+    hit: &mut HitMap,
 ) {
     let theme = app.current_theme();
     let area = centered_rect(68, 7, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
 
     let masked = "*".repeat(password.chars().count());
     let field_style = |idx: usize| {
@@ -1536,6 +2153,7 @@ fn draw_hidden_wifi_modal(
         }
     };
 
+    let hint = tr("hidden.hint");
     let lines = vec![
         Line::from(Span::styled(
             format!(
@@ -1555,16 +2173,30 @@ fn draw_hidden_wifi_modal(
             ),
             field_style(1),
         )),
-        Line::from(Span::styled(
-            tr("hidden.hint"),
-            Style::default().fg(theme.muted),
-        )),
+        Line::from(Span::styled(hint.clone(), Style::default().fg(theme.muted))),
     ];
+
+    let inner_x = area.x.saturating_add(1);
+    let inner_w = area.width.saturating_sub(2);
+    hit.push(
+        Rect::new(inner_x, area.y + 1, inner_w, 1),
+        MouseTarget::ModalFocusField(0),
+    );
+    hit.push(
+        Rect::new(inner_x, area.y + 2, inner_w, 1),
+        MouseTarget::ModalFocusField(1),
+    );
+    push_modal_hint_tokens(
+        hit,
+        inner_x,
+        area.y + 3,
+        area.right().saturating_sub(1),
+        &hint,
+    );
 
     let p = Paragraph::new(lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} {} ", app.icons.wifi, tr("hidden.title"))),
@@ -1578,17 +2210,17 @@ fn draw_sudo_modal(
     app: &App,
     buffer: &Zeroizing<String>,
     error: Option<&str>,
+    hit: &mut HitMap,
 ) {
     let theme = app.current_theme();
     let area = centered_rect(68, 7, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
 
     let masked = "*".repeat(buffer.chars().count());
+    let prompt = tr("sudo.prompt");
     let mut lines = vec![
-        Line::from(Span::styled(
-            tr("sudo.prompt"),
-            Style::default().fg(theme.fg),
-        )),
+        Line::from(Span::styled(prompt.clone(), Style::default().fg(theme.fg))),
         Line::from(Span::styled(
             format!("{masked}_"),
             Style::default().fg(theme.warning),
@@ -1603,8 +2235,7 @@ fn draw_sudo_modal(
 
     let p = Paragraph::new(lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} {} ", app.icons.lock, tr("sudo.title"))),
@@ -1618,46 +2249,76 @@ fn draw_safe_revert_modal(
     app: &App,
     description: &str,
     remaining_secs: u64,
+    hit: &mut HitMap,
 ) {
     let theme = app.current_theme();
-    let area = centered_rect(72, 7, frame.area());
+    let area = centered_rect(84, 7, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, false);
+
+    let block = rounded_block(app)
+        .border_style(Style::default().fg(theme.warning))
+        .style(Style::default().bg(theme.surface).fg(theme.fg))
+        .title(format!(" ! {} ", tr("revert.title")));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
     let prompt = tr("revert.prompt").replace("%{desc}", description);
     let countdown = tr("revert.countdown").replace("%{secs}", &remaining_secs.to_string());
-    let lines = vec![
+    let (timer_part, buttons_part) = countdown
+        .split_once(" — ")
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .unwrap_or_else(|| (countdown.clone(), String::new()));
+
+    let mut lines = vec![
         Line::from(Span::styled(prompt, Style::default().fg(theme.fg))),
         Line::from(""),
         Line::from(Span::styled(
-            countdown,
+            timer_part,
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
         )),
     ];
+    if !buttons_part.is_empty() {
+        lines.push(Line::from(Span::styled(
+            buttons_part.clone(),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let btn_w = UnicodeWidthStr::width(buttons_part.as_str()) as u16;
+        let btn_x = inner.x + inner.width.saturating_sub(btn_w) / 2;
+        let btn_y = inner.y.saturating_add(3);
+        if btn_y < inner.bottom() {
+            push_hint_tokens(hit, btn_x, btn_y, inner.right(), &buttons_part, |seg| {
+                if seg.starts_with("[y/") {
+                    Some(MouseTarget::ModalKey('y'))
+                } else if seg.starts_with("[n/") {
+                    Some(MouseTarget::ModalKey('n'))
+                } else {
+                    None
+                }
+            });
+        }
+    }
 
     let p = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.warning))
-                .style(Style::default().bg(theme.surface).fg(theme.fg))
-                .title(format!(" ! {} ", tr("revert.title"))),
-        )
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true });
-    frame.render_widget(p, area);
+    frame.render_widget(p, inner);
 }
 
-fn draw_help_modal(frame: &mut Frame<'_>, app: &App) {
+fn draw_help_modal(frame: &mut Frame<'_>, app: &App, hit: &mut HitMap) {
     let theme = app.current_theme();
-    let area = centered_rect(68, 9, frame.area());
+    let area = centered_rect(72, 10, frame.area());
     frame.render_widget(Clear, area);
+    begin_modal_hit(hit, area, true);
+    hit.push(area, MouseTarget::ModalClose);
 
     let p = Paragraph::new(tr("help.body"))
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block(app)
                 .border_style(Style::default().fg(theme.accent))
                 .style(Style::default().bg(theme.surface).fg(theme.fg))
                 .title(format!(" {} ", tr("help.title"))),
