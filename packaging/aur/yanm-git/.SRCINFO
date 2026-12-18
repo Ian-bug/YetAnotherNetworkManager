@@ -1,6 +1,6 @@
 pkgbase = yanm-git
 	pkgdesc = Single-binary Linux network manager, sysctl/qdisc optimizer, diagnostics tool, and MCP server
-	pkgver = 0.2.0
+	pkgver = 0.2.1
 	pkgrel = 1
 	url = https://github.com/Ian-bug/YetAnotherNetworkManager
 	arch = x86_64

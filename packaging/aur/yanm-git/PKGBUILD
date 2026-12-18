@@ -1,6 +1,6 @@
 # Maintainer: Ian-bug <Ian-bug@users.noreply.github.com>
 pkgname=yanm-git
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="Single-binary Linux network manager, sysctl/qdisc optimizer, diagnostics tool, and MCP server"
 arch=('x86_64' 'aarch64')

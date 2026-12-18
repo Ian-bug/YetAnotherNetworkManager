@@ -1,6 +1,6 @@
 # Maintainer: Ian-bug <Ian-bug@users.noreply.github.com>
 pkgname=yanm-bin
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="Single-binary Linux network manager, sysctl/qdisc optimizer, diagnostics tool, and MCP server"
 arch=('x86_64' 'aarch64')
@@ -19,8 +19,8 @@ provides=('yanm')
 conflicts=('yanm' 'yanm-git')
 source_x86_64=("${url}/releases/download/v${pkgver}/yanm-v${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
 source_aarch64=("${url}/releases/download/v${pkgver}/yanm-v${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
-sha256sums_x86_64=('330db0eeceb4a47eadc11046f7aebc6aaca2f6f55ec3fe6b093a9eaf9960ae4f')
-sha256sums_aarch64=('8f737fdbe240b8795594b6dd21c558b1d6bfc68360ed7690b086d4ece23b9cd8')
+sha256sums_x86_64=('f57c844f11c3effb34b3d48b44c17fb12aeb6f22f7b3ee95d1b2571e31914fe0')
+sha256sums_aarch64=('948c3881db828f719d625bc970ddb87464318ee13d3391769084d001faee3262')
 
 package() {
     install -Dm755 "${srcdir}/yanm" "${pkgdir}/usr/bin/yanm"
