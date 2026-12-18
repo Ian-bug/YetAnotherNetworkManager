@@ -44,3 +44,6 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 cargo build --release --locked
 ```
+
+## Release Rules
+- Every tagged release MUST include complete changelog notes and `SHA256` checksums (auto-generated from commits by `.github/workflows/release.yml`, and enriched via `gh release edit <tag>` when summarizing user-facing highlights).

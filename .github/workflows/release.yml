@@ -14,12 +14,49 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Create release
+      - name: Generate changelog & create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+          TAG="$GITHUB_REF_NAME"
+          PREV_TAG=$(git tag --sort=-v:refname | grep -Fx -A1 "$TAG" | tail -n1 || true)
+          [ "$PREV_TAG" = "$TAG" ] && PREV_TAG=""
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            ${PREV_TAG:+-f previous_tag_name="$PREV_TAG"} \
+            --jq '.body' > notes.md || true
+
+          if ! grep -qE '^\* ' notes.md; then
+            RANGE="${PREV_TAG:+${PREV_TAG}..}${TAG}"
+            LOG=$(git log "$RANGE" --no-merges --pretty=format:'%s (%h)' | grep -vE '^chore\(release\):' || true)
+            {
+              echo "## What's New in ${TAG}"
+              echo ""
+              FEATS=$(printf '%s\n' "$LOG" | grep -E '^feat(\([^)]+\))?:' || true)
+              FIXES=$(printf '%s\n' "$LOG" | grep -E '^(fix|bug)(\([^)]+\))?:' || true)
+              DOCS=$(printf '%s\n' "$LOG" | grep -E '^(docs|ci|packaging|chore)(\([^)]+\))?:' || true)
+              OTHER=$(printf '%s\n' "$LOG" | grep -vE '^(feat|fix|bug|docs|ci|packaging|chore)(\([^)]+\))?:' || true)
+              for section in "Features:FEATS" "Bug Fixes:FIXES" "Documentation & Packaging:DOCS" "Other Changes:OTHER"; do
+                title="${section%%:*}"
+                var="${section##*:}"
+                val="${!var}"
+                if [ -n "$val" ]; then
+                  echo "### ${title}"
+                  printf '%s\n' "$val" | sed 's/^/- /'
+                  echo ""
+                fi
+              done
+              if [ -n "$PREV_TAG" ]; then
+                echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+              fi
+            } > notes.md
+          fi
+
+          gh release create "$TAG" --title "$TAG" --notes-file notes.md
 
   upload-assets:
     name: Build & Upload (${{ matrix.target }})
@@ -47,3 +84,29 @@ jobs:
           tar: unix
           include: LICENSE,README.md
           checksum: sha256
+
+  finalize-notes:
+    name: Append SHA256 Checksums to Release Notes
+    needs: upload-assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Append checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          mkdir -p sha
+          gh release download "$TAG" -p "*.sha256" -D sha
+          gh release view "$TAG" --json body --jq '.body' > notes.md
+          if ! grep -q '### Checksums' notes.md; then
+            {
+              echo ""
+              echo '### Checksums (`SHA256`)'
+              for f in sha/*.sha256; do
+                hash=$(awk '{print $1}' "$f")
+                file=$(awk '{print $2}' "$f")
+                echo "- \`${file}\`: \`${hash}\`"
+              done
+            } >> notes.md
+            gh release edit "$TAG" --notes-file notes.md
+          fi
